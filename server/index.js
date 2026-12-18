@@ -1,43 +1,60 @@
 const express = require("express");
 const { Pool } = require("pg");
 const cors = require("cors");
-require("dotenv").config();
+const helmet = require("helmet");
 
-// ── Auth ──────────────────────────────────────────────────────────────────────
+const { env } = require("./src/config/env");
+const logger = require("./src/config/logger");
 const { protect } = require("./middleware/auth");
-const authRoutes  = require("./routes/auth");
+const {
+  VALID_CATEGORIES,
+  idParamSchema,
+  createTaskSchema,
+  patchTaskSchema,
+  nearbyQuerySchema,
+  locationBodySchema,
+  predictSchema,
+  feedbackSchema,
+  validate,
+} = require("./src/middleware/validate");
+const {
+  authIpLimiter,
+  apiUserLimiter,
+  locationLimiter,
+} = require("./src/middleware/rateLimit");
+const { errorHandler } = require("./src/middleware/error");
 
-// ── Phase 1 Routes ─────────────────────────────────────────────────────────────
+const authRoutes = require("./routes/auth");
 const bundleRoutes = require("./routes/bundles");
-const routeRoutes  = require("./routes/route");
+const routeRoutes = require("./routes/route");
 
 const app = express();
-const ML_SERVICE_URL = process.env.ML_SERVICE_URL || "http://localhost:5001";
+const ML_SERVICE_URL = env.ML_SERVICE_URL;
 const DEFAULT_RADIUS_METERS = 1000;
 const MAX_RADIUS_METERS = 5000;
-const VALID_CATEGORIES = ["general", "grocery", "pharmacy", "clothing"];
-const DEFAULT_CORS_ORIGINS = [
-  "http://localhost:3001",
-  "http://localhost:3000",
-  "http://localhost:3002",
-  "http://localhost:3003",
-];
 
-app.use(cors({
-  origin: process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(",").map(origin => origin.trim()).filter(Boolean)
-    : DEFAULT_CORS_ORIGINS,
-  methods: ["GET", "POST", "DELETE", "PATCH"],
-  allowedHeaders: ["Content-Type", "Authorization", "X-Guest-ID"],
-}));
+if (env.trustProxy !== undefined) {
+  app.set("trust proxy", env.trustProxy);
+}
+
+app.use(helmet());
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (env.corsOrigins.includes(origin)) return callback(null, true);
+      return callback(new Error("Not allowed by CORS"));
+    },
+    methods: ["GET", "POST", "DELETE", "PATCH"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Guest-ID"],
+  })
+);
 app.use(express.json({ limit: "10kb" }));
 
 // ── DB ────────────────────────────────────────────────────────────────────────
-console.log("DATABASE_URL:", process.env.DATABASE_URL ? "Found" : "Missing");
+logger.info({ databaseConfigured: Boolean(env.DATABASE_URL) }, "Initializing PostgreSQL pool");
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-
-// Expose pool on app.locals so route modules can access it
+const pool = new Pool({ connectionString: env.DATABASE_URL });
 app.locals.pool = pool;
 
 pool.query(`
@@ -67,20 +84,21 @@ pool.query(`
     ADD COLUMN IF NOT EXISTS store_name TEXT,
     ADD COLUMN IF NOT EXISTS rating INT,
     ADD COLUMN IF NOT EXISTS task_id INT;
-`).catch(err => console.error("❌ Schema bootstrap failed:", err.message));
+`).catch((err) => logger.error({ err: err.message }, "Schema bootstrap failed"));
 
 pool.query("SELECT NOW()", (err, res) => {
-  if (err) console.error("❌ DB Connection Failed:", err.message);
-  else     console.log("✅ DB Connected:", res.rows[0].now);
+  if (err) logger.error({ err: err.message }, "DB connection check failed");
+  else logger.info({ dbTime: res.rows[0]?.now }, "DB connected");
 });
 
-// ── Mount all routes ──────────────────────────────────────────────────────────
-app.use("/auth",               authRoutes);
-app.use("/api/smart-bundle",   protect, bundleRoutes);
-app.use("/api/optimize-route", protect, routeRoutes);
+// ── Mount auth and API protection ─────────────────────────────────────────────
+app.use("/auth", authIpLimiter, authRoutes);
+app.use("/api", protect, apiUserLimiter);
+app.use("/api/smart-bundle", bundleRoutes);
+app.use("/api/optimize-route", routeRoutes);
 
 app.get("/health", async (req, res) => {
-  console.log("Health endpoint hit");
+  const isProd = env.NODE_ENV === "production";
   const healthStatus = {
     status: "healthy",
     timestamp: new Date().toISOString(),
@@ -92,7 +110,6 @@ app.get("/health", async (req, res) => {
     },
   };
 
-  // 1. Database Check
   try {
     const dbResult = await pool.query("SELECT NOW()");
     if (dbResult.rows.length > 0) {
@@ -102,11 +119,11 @@ app.get("/health", async (req, res) => {
       healthStatus.status = "unhealthy";
     }
   } catch (err) {
-    healthStatus.services.database = `unhealthy: ${err.message}`;
+    logger.error({ err: err.message }, "Health DB check failed");
+    healthStatus.services.database = "unhealthy";
     healthStatus.status = "unhealthy";
   }
 
-  // 2. ML Service Check
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 1500);
@@ -114,21 +131,23 @@ app.get("/health", async (req, res) => {
     clearTimeout(timeoutId);
     if (mlRes.ok) {
       const mlData = await mlRes.json();
-      healthStatus.services.ml_service = mlData.model_loaded ? "healthy" : "degraded (models not loaded)";
+      healthStatus.services.ml_service = mlData.model_loaded
+        ? "healthy"
+        : "degraded (models not loaded)";
       if (!mlData.model_loaded) {
         healthStatus.status = "degraded";
       }
     } else {
-      healthStatus.services.ml_service = `unhealthy: HTTP ${mlRes.status}`;
+      healthStatus.services.ml_service = isProd ? "unhealthy" : `unhealthy: HTTP ${mlRes.status}`;
       healthStatus.status = "unhealthy";
     }
   } catch (err) {
-    healthStatus.services.ml_service = `unhealthy: ${err.message}`;
+    logger.error({ err: err.message }, "Health ML check failed");
+    healthStatus.services.ml_service = "unhealthy";
     healthStatus.status = "unhealthy";
   }
 
-  // 3. Diagnostic configuration metadata
-  healthStatus.services.osrm_router = process.env.OSRM_TRIP_BASE ? "configured (custom)" : "configured (default)";
+  healthStatus.services.osrm_router = env.OSRM_TRIP_BASE ? "configured (custom)" : "configured (default)";
   healthStatus.services.overpass_osm = "configured (default failover pool)";
 
   const statusCode = healthStatus.status === "unhealthy" ? 500 : 200;
@@ -136,9 +155,11 @@ app.get("/health", async (req, res) => {
 });
 
 // ── Helper Functions ──────────────────────────────────────────────────────────
-function parseCoordinate(value, min, max) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= min && num <= max ? num : null;
+function getMlHeaders() {
+  const headers = { "Content-Type": "application/json" };
+  const key = process.env.ML_INTERNAL_KEY || env.ML_INTERNAL_KEY;
+  if (key) headers["X-Internal-Key"] = key;
+  return headers;
 }
 
 function normalizeRadius(value) {
@@ -151,28 +172,29 @@ function getFallbackCategory(text) {
   const t = text.toLowerCase();
   const keywordMap = {
     clothing: ["shirt", "clothes", "dress", "wear"],
-    grocery:  ["apple", "milk", "fruit", "vegetable", "grocery", "chips", "snack", "chocolate"],
+    grocery: ["apple", "milk", "fruit", "vegetable", "grocery", "chips", "snack", "chocolate"],
     pharmacy: ["medicine", "tablet", "pharmacy"],
   };
   for (const [category, keywords] of Object.entries(keywordMap)) {
-    if (keywords.some(kw => t.includes(kw))) return category;
+    if (keywords.some((kw) => t.includes(kw))) return category;
   }
   return "general";
 }
 
 async function categorizeTask(text, category_override) {
-  if (category_override && VALID_CATEGORIES.includes(category_override))
+  if (category_override && VALID_CATEGORIES.includes(category_override)) {
     return category_override;
+  }
 
   try {
     const controller = new AbortController();
-    const timeoutId  = setTimeout(() => controller.abort(), 2000);
+    const timeoutId = setTimeout(() => controller.abort(), 2000);
 
     const mlResponse = await fetch(`${ML_SERVICE_URL}/predict`, {
-      method:  "POST",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ text }),
-      signal:  controller.signal,
+      method: "POST",
+      headers: getMlHeaders(),
+      body: JSON.stringify({ text }),
+      signal: controller.signal,
     });
     clearTimeout(timeoutId);
 
@@ -180,83 +202,74 @@ async function categorizeTask(text, category_override) {
 
     const mlData = await mlResponse.json();
     if (mlData?.category && VALID_CATEGORIES.includes(mlData.category)) {
-      console.log(`\n🧠 ML Category: ${mlData.category} (conf: ${mlData.confidence.toFixed(2)})`);
+      logger.debug({ category: mlData.category, confidence: mlData.confidence }, "ML categorized task");
       return mlData.category;
     }
     throw new Error("Invalid ML response");
   } catch (err) {
-    console.warn(`\n⚠️ ML failed, using fallback. Reason: ${err.message}`);
+    logger.warn({ err: err.message }, "ML categorize failed, using keyword fallback");
     return getFallbackCategory(text);
   }
 }
 
-// ── Helper: call ML urgency scorer ─────────────────────────────────────────────────────
 async function scoreUrgency(text) {
   try {
     const controller = new AbortController();
-    const timeoutId  = setTimeout(() => controller.abort(), 2000);
+    const timeoutId = setTimeout(() => controller.abort(), 2000);
     const mlResponse = await fetch(`${ML_SERVICE_URL}/urgency`, {
-      method:  "POST",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ text }),
-      signal:  controller.signal,
+      method: "POST",
+      headers: getMlHeaders(),
+      body: JSON.stringify({ text }),
+      signal: controller.signal,
     });
     clearTimeout(timeoutId);
     if (!mlResponse.ok) throw new Error(`Urgency ML status ${mlResponse.status}`);
     const data = await mlResponse.json();
     return {
-      urgency_score:  data.urgency_score  ?? 0.5,
+      urgency_score: data.urgency_score ?? 0.5,
       urgency_reason: data.urgency_reason ?? null,
     };
   } catch (err) {
-    console.warn(`⚠️ Urgency scoring failed: ${err.message}`);
+    logger.warn({ err: err.message }, "Urgency scoring failed, using neutral default");
     return { urgency_score: 0.5, urgency_reason: null };
   }
 }
 
 async function evaluateAndTriggerTask(
-  task, parsedLat, parsedLng,
-  categoryLastTriggered, triggeredCategories, batchMap
+  task,
+  parsedLat,
+  parsedLng,
+  categoryLastTriggered,
+  triggeredCategories,
+  batchMap
 ) {
   const CATEGORY_COOLDOWN_MINUTES = 30;
-
   const radiusMeters = normalizeRadius(task.radius_meters);
 
-  console.log(`  Checking task ${task.id} (${task.category}, ${task.priority} priority, ${radiusMeters}m radius)...`);
-
-  if (triggeredCategories.includes(task.category)) {
-    console.log(`    ⏸️ Category '${task.category}' already triggered this cycle`);
-    return;
-  }
+  if (triggeredCategories.includes(task.category)) return;
 
   if (categoryLastTriggered[task.category]) {
     const diff = (Date.now() - new Date(categoryLastTriggered[task.category])) / 60000;
-    if (diff < CATEGORY_COOLDOWN_MINUTES) {
-      console.log(`    ⏸️ Cooldown (${diff.toFixed(1)}min < ${CATEGORY_COOLDOWN_MINUTES}min)`);
-      return;
-    }
+    if (diff < CATEGORY_COOLDOWN_MINUTES) return;
   }
 
   if (task.triggered_at) {
     const diff = (Date.now() - new Date(task.triggered_at)) / 60000;
-    if (diff < task.cooldown_minutes) {
-      console.log(`    ⏳ Skipped (task in cooldown)`);
-      return;
-    }
+    if (diff < task.cooldown_minutes) return;
   }
 
   const match = await pool.query(
     `SELECT name,
             ROUND(ST_Distance(
               geom,
-              ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')')
+              ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
             )) AS distance_m
      FROM places
      WHERE category = $3
        AND (user_id = $5 OR user_id IS NULL)
        AND ST_DWithin(
          geom,
-         ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')'),
+         ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography,
          $4
        )
      ORDER BY distance_m ASC
@@ -278,36 +291,93 @@ async function evaluateAndTriggerTask(
       reasons.push(`Urgency: High (${(urgencyScore * 100).toFixed(0)}%)`);
     }
 
-    console.log(`    ✅ TRIGGERED: ${match.rows[0].name}`);
     await pool.query(
-      `UPDATE smart_tasks SET status = 'triggered', triggered_at = NOW() WHERE id = $1`,
-      [task.id]
+      `UPDATE smart_tasks SET status = 'triggered', triggered_at = NOW() WHERE id = $1 AND user_id = $2`,
+      [task.id, task.user_id]
     );
     await pool.query(
       `INSERT INTO trigger_events
          (user_id, task_id, category, place_name, distance_m, radius_meters, priority, urgency_score, reason)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
-      [task.user_id, task.id, task.category, match.rows[0].name, distanceM, radiusMeters,
-       task.priority, urgencyScore, JSON.stringify(reasons)]
+      [
+        task.user_id,
+        task.id,
+        task.category,
+        match.rows[0].name,
+        distanceM,
+        radiusMeters,
+        task.priority,
+        urgencyScore,
+        JSON.stringify(reasons),
+      ]
     );
     triggeredCategories.push(task.category);
     if (!batchMap[task.category]) batchMap[task.category] = [];
     batchMap[task.category].push({
-      task_id:  task.id,
-      task:     task.raw_text,
-      place:    match.rows[0].name,
+      task_id: task.id,
+      task: task.raw_text,
+      place: match.rows[0].name,
       priority: task.priority,
       distance_m: distanceM,
       urgency_score: urgencyScore,
       reasons,
     });
-  } else {
-    console.log(`    ❌ No nearby places`);
   }
 }
 
+// ── ML Gateway Proxy Routes ───────────────────────────────────────────────────
+app.post("/api/predict", validate(predictSchema), async (req, res) => {
+  const { text } = req.body;
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 2000);
+    const mlResponse = await fetch(`${ML_SERVICE_URL}/predict`, {
+      method: "POST",
+      headers: getMlHeaders(),
+      body: JSON.stringify({ text }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (!mlResponse.ok) throw new Error(`ML status ${mlResponse.status}`);
+    const data = await mlResponse.json();
+    return res.json(data);
+  } catch (err) {
+    logger.warn({ err: err.message }, "Gateway /api/predict failed, returning fallback");
+    return res.json({
+      category: getFallbackCategory(text),
+      confidence: 0.0,
+      used_fallback: true,
+    });
+  }
+});
+
+app.post("/api/feedback", validate(feedbackSchema), async (req, res) => {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const mlResponse = await fetch(`${ML_SERVICE_URL}/feedback`, {
+      method: "POST",
+      headers: getMlHeaders(),
+      body: JSON.stringify(req.body),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (!mlResponse.ok) {
+      logger.warn({ status: mlResponse.status }, "Gateway /api/feedback rejected by ML service");
+      return res.status(502).json({ error: "ML feedback service unavailable" });
+    }
+    const data = await mlResponse.json();
+    return res.json(data);
+  } catch (err) {
+    logger.warn({ err: err.message }, "Gateway /api/feedback failed");
+    return res.status(502).json({ error: "ML feedback service unavailable" });
+  }
+});
+
 // ── Tasks ─────────────────────────────────────────────────────────────────────
-app.get("/api/tasks", protect, async (req, res) => {
+app.get("/api/tasks", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT id, raw_text as text, category, priority, status,
@@ -320,7 +390,7 @@ app.get("/api/tasks", protect, async (req, res) => {
     );
     res.json(result.rows);
   } catch (err) {
-    console.error("Error fetching tasks:", err);
+    logger.error({ err: err.message }, "Error fetching tasks");
     res.status(500).json({ error: "Failed to fetch tasks" });
   }
 });
@@ -328,22 +398,10 @@ app.get("/api/tasks", protect, async (req, res) => {
 const taskCreateHandler = async (req, res) => {
   const { text, priority, category_override, radius_meters } = req.body;
 
-  if (!text || typeof text !== "string" || !text.trim())
-    return res.status(400).json({ error: "Text is required" });
-  if (text.trim().length > 200)
-    return res.status(400).json({ error: "Task text must be ≤200 characters" });
-
-  const validPriorities = ["high", "medium", "low"];
-  const finalPriority   = validPriorities.includes(priority) ? priority : "medium";
-  const finalRadius     = normalizeRadius(radius_meters);
-
-  // Run ML classification + urgency scoring in parallel
   const [category, { urgency_score, urgency_reason }] = await Promise.all([
     categorizeTask(text, category_override),
     scoreUrgency(text),
   ]);
-
-  console.log(`🔥 Urgency: "${text}" → ${urgency_score} (${urgency_reason || 'no signals'})`);
 
   try {
     const result = await pool.query(
@@ -353,35 +411,42 @@ const taskCreateHandler = async (req, res) => {
        RETURNING id, raw_text as text, raw_text, category, priority,
                  status, triggered_at, created_at, cooldown_minutes,
                  radius_meters, urgency_score, urgency_reason`,
-      [text, category, finalPriority, req.auth.userId, finalRadius, urgency_score, urgency_reason]
+      [text, category, priority, req.auth.userId, radius_meters, urgency_score, urgency_reason]
     );
-    console.log(`✅ Task created: "${text}" (${finalPriority}, urgency: ${urgency_score}, radius: ${finalRadius}m)`);
+    logger.info(
+      { taskId: result.rows[0]?.id, category, priority },
+      "Task created"
+    );
     res.json(result.rows[0]);
   } catch (err) {
-    console.error(err);
+    logger.error({ err: err.message }, "Task creation DB error");
     res.status(500).json({ error: "DB error" });
   }
 };
 
-app.post("/tasks",     protect, taskCreateHandler);
-app.post("/api/tasks", protect, taskCreateHandler);
+app.post("/tasks", protect, apiUserLimiter, validate(createTaskSchema), taskCreateHandler);
+app.post("/api/tasks", validate(createTaskSchema), taskCreateHandler);
 
-app.delete("/api/tasks/:id", protect, async (req, res) => {
-  const { id } = req.params;
-  try {
-    const result = await pool.query(
-      `DELETE FROM smart_tasks WHERE id = $1 AND user_id = $2 RETURNING id`,
-      [id, req.auth.userId]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: "Task not found" });
-    res.json({ success: true, id });
-  } catch (err) {
-    console.error("Error deleting task:", err);
-    res.status(500).json({ error: "Failed to delete task" });
+app.delete(
+  "/api/tasks/:id",
+  validate(idParamSchema, "params"),
+  async (req, res) => {
+    const { id } = req.validated.params;
+    try {
+      const result = await pool.query(
+        `DELETE FROM smart_tasks WHERE id = $1 AND user_id = $2 RETURNING id`,
+        [id, req.auth.userId]
+      );
+      if (!result.rows.length) return res.status(404).json({ error: "Task not found" });
+      res.json({ success: true, id: String(id) });
+    } catch (err) {
+      logger.error({ err: err.message }, "Error deleting task");
+      res.status(500).json({ error: "Failed to delete task" });
+    }
   }
-});
+);
 
-app.get("/api/trigger-events", protect, async (req, res) => {
+app.get("/api/trigger-events", async (req, res) => {
   try {
     const { rows } = await pool.query(
       `SELECT
@@ -405,56 +470,79 @@ app.get("/api/trigger-events", protect, async (req, res) => {
 
     res.json({ summary: rows[0], by_category: byCategory.rows });
   } catch (err) {
-    console.error("Trigger event stats error:", err);
+    logger.error({ err: err.message }, "Trigger event stats error");
     res.status(500).json({ error: "Failed to load trigger event stats" });
   }
 });
 
+app.patch(
+  "/api/tasks/:id",
+  validate(idParamSchema, "params"),
+  validate(patchTaskSchema),
+  async (req, res) => {
+    const { id } = req.validated.params;
+    const { status, chosen_store, rating } = req.body;
 
-app.patch("/api/tasks/:id", protect, async (req, res) => {
-  const { id } = req.params;
-  const { status, chosen_store, rating } = req.body;
-  const validStatuses = ["pending", "triggered", "completed"];
-
-  if (!status || !validStatuses.includes(status))
-    return res.status(400).json({ error: "Invalid status" });
-
-  try {
-    const result = await pool.query(
-      `UPDATE smart_tasks SET status = $1
-       WHERE id = $2 AND user_id = $3
-       RETURNING id, raw_text as text, raw_text, category, priority, status`,
-      [status, id, req.auth.userId]
-    );
-    if (!result.rows.length) return res.status(404).json({ error: "Task not found" });
-
-    const task = result.rows[0];
-    if (status === "completed") {
-      await pool.query(
-        `INSERT INTO user_habits (user_id, category, item_text, store_name, rating, task_id, completed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
-        [req.auth.userId, task.category, task.raw_text || task.text,
-         typeof chosen_store === "string" ? chosen_store.slice(0, 200) : null,
-         Number.isInteger(Number(rating)) ? Number(rating) : null,
-         task.id]
+    try {
+      const result = await pool.query(
+        `UPDATE smart_tasks SET status = $1
+         WHERE id = $2 AND user_id = $3
+         RETURNING id, raw_text as text, raw_text, category, priority, status`,
+        [status, id, req.auth.userId]
       );
+      if (!result.rows.length) return res.status(404).json({ error: "Task not found" });
+
+      const task = result.rows[0];
+      if (status === "completed") {
+        await pool.query(
+          `INSERT INTO user_habits (user_id, category, item_text, store_name, rating, task_id, completed_at)
+           VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+          [
+            req.auth.userId,
+            task.category,
+            task.raw_text || task.text,
+            chosen_store ?? null,
+            rating ?? null,
+            task.id,
+          ]
+        );
+      }
+
+      logger.info({ taskId: id, status }, "Task updated");
+      res.json(task);
+    } catch (err) {
+      logger.error({ err: err.message }, "Error updating task");
+      res.status(500).json({ error: "Failed to update task" });
+    }
+  }
+);
+
+// ── Account / Data Deletion ───────────────────────────────────────────────────
+app.delete("/api/me", async (req, res) => {
+  const userId = req.auth.userId;
+  try {
+    await pool.query(`DELETE FROM trigger_events WHERE user_id = $1`, [userId]);
+    await pool.query(`DELETE FROM user_habits WHERE user_id = $1`, [userId]);
+    await pool.query(`DELETE FROM smart_tasks WHERE user_id = $1`, [userId]);
+
+    if (userId.startsWith("mobile_")) {
+      const numericId = Number(userId.slice(7));
+      if (Number.isInteger(numericId) && numericId > 0) {
+        await pool.query(`DELETE FROM mobile_users WHERE id = $1`, [numericId]);
+      }
     }
 
-    console.log(`✅ Task ${id} → ${status}`);
-    res.json(task);
+    logger.info({ userId }, "Deleted user data");
+    res.json({ success: true });
   } catch (err) {
-    console.error("Error updating task:", err);
-    res.status(500).json({ error: "Failed to update task" });
+    logger.error({ err: err.message }, "Error deleting user data");
+    res.status(500).json({ error: "Failed to delete account data" });
   }
 });
 
 // ── Nearby ────────────────────────────────────────────────────────────────────
-app.get("/nearby", protect, async (req, res) => {
-  const { lat, lng, category } = req.query;
-  const parsedLat = parseCoordinate(lat, -90, 90);
-  const parsedLng = parseCoordinate(lng, -180, 180);
-  if (parsedLat === null || parsedLng === null || !VALID_CATEGORIES.includes(category))
-    return res.status(400).json({ error: "Valid lat, lng, and category required" });
+app.get("/nearby", protect, apiUserLimiter, validate(nearbyQuerySchema, "query"), async (req, res) => {
+  const { lat: parsedLat, lng: parsedLng, category, radius } = req.validated.query;
 
   try {
     const result = await pool.query(
@@ -463,31 +551,25 @@ app.get("/nearby", protect, async (req, res) => {
               ST_X(geom::geometry) as lng,
               ROUND(ST_Distance(
                 geom,
-                ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')')
+                ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
               )) AS distance
        FROM places
        WHERE category = $3
          AND (user_id = $4 OR user_id IS NULL)
-         AND ST_DWithin(geom, ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')'), $5)
+         AND ST_DWithin(geom, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $5)
        ORDER BY distance ASC`,
-      [parsedLng, parsedLat, category, req.auth.userId, MAX_RADIUS_METERS]
+      [parsedLng, parsedLat, category, req.auth.userId, radius]
     );
     res.json(result.rows);
   } catch (err) {
-    console.error("Geo query error:", err);
+    logger.error({ err: err.message }, "Geo query error");
     res.status(500).json({ error: "Geo query failed" });
   }
 });
 
 // ── Location trigger ──────────────────────────────────────────────────────────
-app.post("/location", protect, async (req, res) => {
-  const { lat, lng } = req.body;
-  const parsedLat = parseCoordinate(lat, -90, 90);
-  const parsedLng = parseCoordinate(lng, -180, 180);
-  if (parsedLat === null || parsedLng === null)
-    return res.status(400).json({ error: "Valid lat and lng required" });
-
-  console.log(`\n📍 Location: ${lat}, ${lng} — user ${req.auth.userId}`);
+app.post("/location", protect, locationLimiter, validate(locationBodySchema), async (req, res) => {
+  const { lat: parsedLat, lng: parsedLng } = req.body;
 
   try {
     const tasks = await pool.query(
@@ -500,7 +582,6 @@ app.post("/location", protect, async (req, res) => {
          created_at DESC`,
       [req.auth.userId]
     );
-    console.log(`📋 ${tasks.rows.length} pending tasks`);
 
     const categoryLastTriggered = {};
     const categoryChecks = await pool.query(
@@ -510,38 +591,44 @@ app.post("/location", protect, async (req, res) => {
        GROUP BY category`,
       [req.auth.userId]
     );
-    categoryChecks.rows.forEach(r => {
+    categoryChecks.rows.forEach((r) => {
       categoryLastTriggered[r.category] = r.last_triggered;
     });
 
-    const batchMap           = {};
+    const batchMap = {};
     const triggeredCategories = [];
 
     for (const task of tasks.rows) {
       await evaluateAndTriggerTask(
-        task, parsedLat, parsedLng,
-        categoryLastTriggered, triggeredCategories, batchMap
+        task,
+        parsedLat,
+        parsedLng,
+        categoryLastTriggered,
+        triggeredCategories,
+        batchMap
       );
     }
 
-    const batches = Object.keys(batchMap).map(category => {
+    const batches = Object.keys(batchMap).map((category) => {
       const order = { high: 1, medium: 2, low: 3 };
       const sorted = batchMap[category].sort((a, b) => order[a.priority] - order[b.priority]);
       return { category, count: sorted.length, tasks: sorted.slice(0, 5) };
     });
 
-    console.log(`✅ ${batches.length} batch(es)\n`);
+    logger.info({ batchCount: batches.length }, "Processed location trigger check");
     res.json({ batches });
   } catch (err) {
-    console.error("❌ Trigger error:", err);
+    logger.error({ err: err.message }, "Trigger engine error");
     res.status(500).json({ error: "Trigger engine failed" });
   }
 });
 
+app.use(errorHandler);
+
 // ── Start ─────────────────────────────────────────────────────────────────────
-const PORT = process.env.PORT || 3000;
+const PORT = env.PORT;
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
+  app.listen(PORT, () => logger.info({ port: PORT }, "Server listening"));
 }
 
 module.exports = app;

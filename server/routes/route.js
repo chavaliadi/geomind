@@ -10,31 +10,22 @@
 
 const express = require('express');
 const router  = express.Router();
+const { env } = require('../src/config/env');
+const logger = require('../src/config/logger');
+const { optimizeRouteSchema, validate } = require('../src/middleware/validate');
 
-const OSRM_TRIP_BASE = process.env.OSRM_TRIP_BASE || 'https://router.project-osrm.org/trip/v1/driving';
+const OSRM_TRIP_BASE = env.OSRM_TRIP_BASE;
 
 /**
  * POST /api/optimize-route
  */
-router.post('/', async (req, res) => {
-  const { waypoints, userLat, userLng } = req.body;
-
-  if (!Array.isArray(waypoints) || waypoints.length < 1) {
-    return res.status(400).json({ error: 'waypoints array required (min 1 stop)' });
-  }
-  const parsedUserLat = parseCoordinate(userLat, -90, 90);
-  const parsedUserLng = parseCoordinate(userLng, -180, 180);
-  if (parsedUserLat === null || parsedUserLng === null) {
-    return res.status(400).json({ error: 'Valid userLat and userLng required' });
-  }
-
-  const parsedWaypoints = waypoints
-    .map(w => ({ ...w, lat: parseCoordinate(w.lat, -90, 90), lng: parseCoordinate(w.lng, -180, 180) }))
-    .filter(w => w.lat !== null && w.lng !== null);
-
-  if (parsedWaypoints.length !== waypoints.length) {
-    return res.status(400).json({ error: 'Every waypoint must include valid lat and lng' });
-  }
+router.post('/', validate(optimizeRouteSchema), async (req, res) => {
+  const { waypoints, userLat: parsedUserLat, userLng: parsedUserLng } = req.body;
+  const parsedWaypoints = waypoints.map((w) => ({
+    ...w,
+    lat: Number(w.lat),
+    lng: Number(w.lng),
+  }));
 
   // Build coordinate string: user position first, then all stops
   const allPoints = [
@@ -98,7 +89,7 @@ router.post('/', async (req, res) => {
     });
 
   } catch (err) {
-    console.error('❌ Route optimizer error:', err.message);
+    logger.error({ err: err.message }, 'Route optimizer error');
     return res.json({
       ...buildFallbackRoute(parsedUserLat, parsedUserLng, parsedWaypoints),
       warning: 'OSRM unavailable; returned straight-line fallback route.',

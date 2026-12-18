@@ -1,18 +1,35 @@
 const express = require("express");
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { Pool } = require("pg");
-require("dotenv").config();
+const { env } = require("../src/config/env");
+const logger = require("../src/config/logger");
+const { authCredentialsSchema, validate } = require("../src/middleware/validate");
+const { authEmailLimiter } = require("../src/middleware/rateLimit");
 
 const router = express.Router();
-const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const JWT_SECRET = process.env.JWT_SECRET;
+const pool = new Pool({ connectionString: env.DATABASE_URL });
 
-if (!JWT_SECRET) {
-  console.warn("⚠️ JWT_SECRET is not set. /auth/login and /auth/register cannot issue mobile tokens.");
+const DUMMY_BCRYPT_HASH = "$2b$12$9sDWjo4834dv0Gd65CTwtuTU.ScQjKD5vE70ytU5JBXVmzJwfAKOu";
+const JWT_SIGN_OPTS_MOBILE = {
+  algorithm: "HS256",
+  expiresIn: "1h",
+  issuer: "geomind",
+  audience: "geomind-client",
+};
+const JWT_SIGN_OPTS_GUEST = {
+  algorithm: "HS256",
+  expiresIn: "7d",
+  issuer: "geomind",
+  audience: "geomind-client",
+};
+
+if (!env.JWT_SECRET) {
+  logger.warn("JWT_SECRET is not set; /auth endpoints cannot issue tokens until configured.");
 }
 
-// Ensure mobile_users table exists
+// Ensure mobile_users table exists (deferred to migrations in Phase 2.2)
 pool.query(`
   CREATE TABLE IF NOT EXISTS mobile_users (
     id          SERIAL PRIMARY KEY,
@@ -20,81 +37,89 @@ pool.query(`
     password    TEXT NOT NULL,
     created_at  TIMESTAMPTZ DEFAULT NOW()
   )
-`).catch(err => console.error("❌ mobile_users table error:", err.message));
+`).catch((err) => logger.error({ err: err.message }, "mobile_users table bootstrap failed"));
 
-const makeToken = (userId) =>
-  jwt.sign(
-    { userId: String(userId), source: "mobile" },
-    JWT_SECRET,
-    { expiresIn: "30d" }
-  );
+function getJwtSecret() {
+  return process.env.JWT_SECRET || env.JWT_SECRET;
+}
+
+const makeMobileToken = (userId, secret) =>
+  jwt.sign({ userId: String(userId), source: "mobile" }, secret, JWT_SIGN_OPTS_MOBILE);
+
+const makeGuestToken = (userId, secret) =>
+  jwt.sign({ userId: String(userId), source: "guest" }, secret, JWT_SIGN_OPTS_GUEST);
+
+// POST /auth/guest
+router.post("/guest", (req, res) => {
+  const secret = getJwtSecret();
+  if (!secret) {
+    return res.status(503).json({ error: "Guest auth is not configured on the server." });
+  }
+  const userId = `guest_${crypto.randomUUID()}`;
+  const token = makeGuestToken(userId, secret);
+  logger.info({ source: "guest" }, "Issued guest session token");
+  return res.status(201).json({ token, userId });
+});
 
 // POST /auth/register
-router.post("/register", async (req, res) => {
+router.post("/register", authEmailLimiter, validate(authCredentialsSchema), async (req, res) => {
   const { email, password } = req.body;
-
-  if (!email || !password)
-    return res.status(400).json({ error: "Email and password are required." });
-  if (!JWT_SECRET)
-    return res.status(503).json({ error: "Mobile auth is not configured. Set JWT_SECRET on the server." });
-
-  if (password.length < 6)
-    return res.status(400).json({ error: "Password must be at least 6 characters." });
+  const secret = getJwtSecret();
+  if (!secret) {
+    return res.status(503).json({ error: "Mobile auth is not configured on the server." });
+  }
 
   try {
     const hashed = await bcrypt.hash(password, 12);
     const result = await pool.query(
       `INSERT INTO mobile_users (email, password) VALUES ($1, $2)
        RETURNING id, email, created_at`,
-      [email.toLowerCase().trim(), hashed]
+      [email, hashed]
     );
     const user = result.rows[0];
-    console.log(`✅ Mobile user registered: ${user.email}`);
+    logger.info({ userId: user.id }, "Mobile user registered");
     res.status(201).json({
-      token: makeToken(`mobile_${user.id}`),
+      token: makeMobileToken(`mobile_${user.id}`, secret),
       user: { id: user.id, email: user.email },
     });
   } catch (err) {
     if (err.code === "23505") {
-      // unique_violation — email already exists
-      return res.status(409).json({ error: "An account with this email already exists." });
+      return res.status(409).json({ error: "Registration could not be completed." });
     }
-    console.error("Register error:", err);
+    logger.error({ err: err.message }, "Register error");
     res.status(500).json({ error: "Registration failed. Please try again." });
   }
 });
 
 // POST /auth/login
-router.post("/login", async (req, res) => {
+router.post("/login", authEmailLimiter, validate(authCredentialsSchema), async (req, res) => {
   const { email, password } = req.body;
-
-  if (!email || !password)
-    return res.status(400).json({ error: "Email and password are required." });
-  if (!JWT_SECRET)
-    return res.status(503).json({ error: "Mobile auth is not configured. Set JWT_SECRET on the server." });
+  const secret = getJwtSecret();
+  if (!secret) {
+    return res.status(503).json({ error: "Mobile auth is not configured on the server." });
+  }
 
   try {
     const result = await pool.query(
       `SELECT id, email, password FROM mobile_users WHERE email = $1`,
-      [email.toLowerCase().trim()]
+      [email]
     );
 
-    if (result.rows.length === 0)
+    const user = result.rows[0] || null;
+    const hashToCheck = user ? user.password : DUMMY_BCRYPT_HASH;
+    const match = await bcrypt.compare(password, hashToCheck);
+
+    if (!user || !match) {
       return res.status(401).json({ error: "Invalid email or password." });
+    }
 
-    const user = result.rows[0];
-    const match = await bcrypt.compare(password, user.password);
-
-    if (!match)
-      return res.status(401).json({ error: "Invalid email or password." });
-
-    console.log(`✅ Mobile user logged in: ${user.email}`);
+    logger.info({ userId: user.id }, "Mobile user logged in");
     res.json({
-      token: makeToken(`mobile_${user.id}`),
+      token: makeMobileToken(`mobile_${user.id}`, secret),
       user: { id: user.id, email: user.email },
     });
   } catch (err) {
-    console.error("Login error:", err);
+    logger.error({ err: err.message }, "Login error");
     res.status(500).json({ error: "Login failed. Please try again." });
   }
 });

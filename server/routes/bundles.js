@@ -14,7 +14,10 @@
 const express  = require('express');
 const router   = express.Router();
 const { buildFallbackRoute, haversine } = require('./route');
-const OSRM_TRIP_BASE = process.env.OSRM_TRIP_BASE || 'https://router.project-osrm.org/trip/v1/driving';
+const { env } = require('../src/config/env');
+const logger = require('../src/config/logger');
+const { smartBundleQuerySchema, validate } = require('../src/middleware/validate');
+const OSRM_TRIP_BASE = env.OSRM_TRIP_BASE;
 
 // ── Overpass API config ───────────────────────────────────────────────────────
 const OVERPASS_ENDPOINTS = [
@@ -173,12 +176,12 @@ async function fetchLocalStores(pool, category, userId, userLat, userLng, radius
             ST_X(geom::geometry) AS lng,
             ROUND(ST_Distance(
               geom,
-              ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')')
+              ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
             )) AS distance_m
      FROM places
      WHERE category = $3
        AND (user_id = $4 OR user_id IS NULL)
-       AND ST_DWithin(geom, ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')'), $5)
+       AND ST_DWithin(geom, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $5)
      ORDER BY distance_m ASC
      LIMIT 5`,
     [userLng, userLat, category, userId, radiusM]
@@ -213,12 +216,12 @@ async function optimizeRoute(userLat, userLng, stops) {
     clearTimeout(tid);
 
     if (!res.ok) {
-      console.warn(`⚠️ OSRM returned HTTP ${res.status}; falling back to Haversine route.`);
+      logger.warn({ status: res.status }, 'OSRM returned non-OK HTTP status; falling back to Haversine route');
       return buildFallbackRoute(userLat, userLng, stops);
     }
     const data = await res.json();
     if (data.code !== 'Ok' || !data.trips?.length) {
-      console.warn(`⚠️ OSRM code ${data?.code}; falling back to Haversine route.`);
+      logger.warn({ code: data?.code }, 'OSRM returned non-Ok code; falling back to Haversine route');
       return buildFallbackRoute(userLat, userLng, stops);
     }
 
@@ -241,19 +244,14 @@ async function optimizeRoute(userLat, userLng, stops) {
       osrm_used:        true,
     };
   } catch (err) {
-    console.warn(`⚠️ OSRM failed (${err.message}); falling back to Haversine route.`);
+    logger.warn({ err: err.message }, 'OSRM failed; falling back to Haversine route');
     return buildFallbackRoute(userLat, userLng, stops);
   }
 }
 
 // ── GET /api/smart-bundle ─────────────────────────────────────────────────────
-router.get('/', async (req, res) => {
-  const { lat, lng, radius = 2000 } = req.query;
-  const userLat = parseCoordinate(lat, -90, 90);
-  const userLng = parseCoordinate(lng, -180, 180);
-  if (userLat === null || userLng === null) return res.status(400).json({ error: 'Valid lat and lng required' });
-
-  const radiusM = Math.min(parseInt(radius, 10) || 2000, 5000); // cap at 5km
+router.get('/', validate(smartBundleQuerySchema, 'query'), async (req, res) => {
+  const { lat: userLat, lng: userLng, radius: radiusM } = req.validated.query;
 
   const pool = req.app.locals.pool;
 
@@ -385,8 +383,8 @@ router.get('/', async (req, res) => {
     });
 
   } catch (err) {
-    console.error('❌ Smart bundle error:', err);
-    return res.status(500).json({ error: 'Smart bundle failed', detail: err.message });
+    logger.error({ err: err.message }, 'Smart bundle error');
+    return res.status(500).json({ error: 'Smart bundle failed' });
   }
 });
 
