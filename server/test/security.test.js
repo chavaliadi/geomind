@@ -340,6 +340,73 @@ test("security: production env validation fails fast on missing/short JWT_SECRET
       }),
     /CORS_ORIGINS/
   );
+
+  // TTL defaults and validation
+  const defaults = loadEnv({});
+  assert.equal(defaults.JWT_ACCESS_TTL, "1h");
+  assert.equal(defaults.JWT_GUEST_TTL, "7d");
+
+  const customTtl = loadEnv({ JWT_ACCESS_TTL: "15m", JWT_GUEST_TTL: "2d" });
+  assert.equal(customTtl.JWT_ACCESS_TTL, "15m");
+  assert.equal(customTtl.JWT_GUEST_TTL, "2d");
+
+  assert.throws(() => loadEnv({ JWT_ACCESS_TTL: "forever" }), /JWT_ACCESS_TTL/);
+  assert.throws(() => loadEnv({ JWT_GUEST_TTL: "0h" }), /JWT_GUEST_TTL/);
+});
+
+test("security: /auth/guest and /auth/login honor JWT_ACCESS_TTL and JWT_GUEST_TTL", async () => {
+  const bcrypt = require("bcryptjs");
+  const passwordHash = await bcrypt.hash("validPassword123", 4);
+  queryHandler = async () => ({
+    rows: [{ id: 5, email: "ttl@example.com", password: passwordHash }],
+  });
+
+  // Defaults: 1h (3600s) and 7d (604800s)
+  const guestDefault = await request(app).post("/auth/guest").send({});
+  assert.equal(guestDefault.status, 201);
+  const decodedGuestDefault = jwt.verify(guestDefault.body.token, TEST_JWT_SECRET, {
+    algorithms: ["HS256"],
+    issuer: "geomind",
+    audience: "geomind-client",
+  });
+  assert.equal(decodedGuestDefault.exp - decodedGuestDefault.iat, 7 * 24 * 3600);
+
+  const loginDefault = await request(app)
+    .post("/auth/login")
+    .send({ email: "ttl@example.com", password: "validPassword123" });
+  assert.equal(loginDefault.status, 200);
+  const decodedLoginDefault = jwt.verify(loginDefault.body.token, TEST_JWT_SECRET, {
+    algorithms: ["HS256"],
+    issuer: "geomind",
+    audience: "geomind-client",
+  });
+  assert.equal(decodedLoginDefault.exp - decodedLoginDefault.iat, 3600);
+
+  // Overridden TTLs
+  process.env.JWT_ACCESS_TTL = "15m";
+  process.env.JWT_GUEST_TTL = "2d";
+  try {
+    const guestCustom = await request(app).post("/auth/guest").send({});
+    const decodedGuestCustom = jwt.verify(guestCustom.body.token, TEST_JWT_SECRET, {
+      algorithms: ["HS256"],
+      issuer: "geomind",
+      audience: "geomind-client",
+    });
+    assert.equal(decodedGuestCustom.exp - decodedGuestCustom.iat, 2 * 24 * 3600);
+
+    const loginCustom = await request(app)
+      .post("/auth/login")
+      .send({ email: "ttl@example.com", password: "validPassword123" });
+    const decodedLoginCustom = jwt.verify(loginCustom.body.token, TEST_JWT_SECRET, {
+      algorithms: ["HS256"],
+      issuer: "geomind",
+      audience: "geomind-client",
+    });
+    assert.equal(decodedLoginCustom.exp - decodedLoginCustom.iat, 15 * 60);
+  } finally {
+    delete process.env.JWT_ACCESS_TTL;
+    delete process.env.JWT_GUEST_TTL;
+  }
 });
 
 test("security: smart-bundle 500 error does not leak err.message", async () => {

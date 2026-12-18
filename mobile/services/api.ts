@@ -1,14 +1,50 @@
 import * as SecureStore from 'expo-secure-store';
 
 const API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:3000';
-const GUEST_TOKEN_KEY = 'geomind_guest_token';
+export const TOKEN_KEY = 'geomind_jwt';
+export const USER_KEY = 'geomind_user';
+export const GUEST_TOKEN_KEY = 'geomind_guest_token';
+
+export class RegisteredSessionExpiredError extends Error {
+  constructor() {
+    super('Session expired. Please sign in again.');
+    this.name = 'RegisteredSessionExpiredError';
+  }
+}
+
+export class GuestSessionExpiredError extends Error {
+  constructor() {
+    super('Guest session expired. Sign in or start a new guest session to continue.');
+    this.name = 'GuestSessionExpiredError';
+  }
+}
 
 export let getAuthToken: (() => Promise<string | null>) | null = null;
-export const setTokenGetter = (getter: () => Promise<string | null>) => {
+export const setTokenGetter = (getter: (() => Promise<string | null>) | null) => {
   getAuthToken = getter;
 };
 
+type UnauthorizedKind = 'registered' | 'guest';
+let onUnauthorized: ((kind: UnauthorizedKind) => void | Promise<void>) | null = null;
+export const setUnauthorizedHandler = (
+  handler: ((kind: UnauthorizedKind) => void | Promise<void>) | null
+) => {
+  onUnauthorized = handler;
+};
+
 let cachedGuestToken: string | null = null;
+
+export async function resetGuestSession(): Promise<void> {
+  cachedGuestToken = null;
+  await SecureStore.deleteItemAsync(GUEST_TOKEN_KEY);
+}
+
+async function clearStoredRegisteredAuth(): Promise<void> {
+  await Promise.all([
+    SecureStore.deleteItemAsync(TOKEN_KEY),
+    SecureStore.deleteItemAsync(USER_KEY),
+  ]);
+}
 
 async function getOrCreateGuestToken(): Promise<string> {
   if (cachedGuestToken) return cachedGuestToken;
@@ -36,20 +72,51 @@ async function getOrCreateGuestToken(): Promise<string> {
   return data.token;
 }
 
-const getAuthHeaders = async (): Promise<Record<string, string>> => {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+async function resolveAuth(): Promise<{ kind: UnauthorizedKind; token: string }> {
   if (getAuthToken) {
     const token = await getAuthToken();
     if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-      return headers;
+      return { kind: 'registered', token };
     }
   }
-
   const guestToken = await getOrCreateGuestToken();
-  headers['Authorization'] = `Bearer ${guestToken}`;
-  return headers;
-};
+  return { kind: 'guest', token: guestToken };
+}
+
+/**
+ * Single centralized fetch wrapper for all authenticated API calls.
+ * Handles 401 in one place without auto-reissuing guest identities.
+ */
+async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const { kind, token } = await resolveAuth();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init.headers as Record<string, string>) || {}),
+    Authorization: `Bearer ${token}`,
+  };
+
+  const res = await fetch(`${API_URL}${path}`, { ...init, headers });
+
+  if (res.status === 401) {
+    // TODO(commit-9-refresh-tokens): Attempt refresh-token rotation before expiring the session.
+    if (kind === 'registered') {
+      await clearStoredRegisteredAuth();
+      if (onUnauthorized) {
+        await onUnauthorized('registered');
+      }
+      throw new RegisteredSessionExpiredError();
+    }
+
+    // Guest: do NOT call POST /auth/guest again automatically — that would issue
+    // a new guest_<uuid> and orphan tasks created under the expired guest session.
+    if (onUnauthorized) {
+      await onUnauthorized('guest');
+    }
+    throw new GuestSessionExpiredError();
+  }
+
+  return res;
+}
 
 export interface Task {
   id: string;
@@ -76,9 +143,7 @@ async function handleResponse(res: Response, action: string) {
 }
 
 export async function fetchTasks(): Promise<Task[]> {
-  const res = await fetch(`${API_URL}/api/tasks`, {
-    headers: await getAuthHeaders(),
-  });
+  const res = await apiFetch('/api/tasks');
   await handleResponse(res, 'Fetch tasks');
   const data = await res.json();
   return data.map((t: any): Task => ({
@@ -95,9 +160,8 @@ export async function fetchTasks(): Promise<Task[]> {
 }
 
 export async function createTask(text: string, priority: string, category?: string): Promise<Task> {
-  const res = await fetch(`${API_URL}/api/tasks`, {
+  const res = await apiFetch('/api/tasks', {
     method: 'POST',
-    headers: await getAuthHeaders(),
     body: JSON.stringify({ text, priority, category_override: category }),
   });
   await handleResponse(res, 'Create task');
@@ -114,17 +178,15 @@ export async function createTask(text: string, priority: string, category?: stri
 }
 
 export async function deleteTask(id: string): Promise<void> {
-  const res = await fetch(`${API_URL}/api/tasks/${id}`, {
+  const res = await apiFetch(`/api/tasks/${id}`, {
     method: 'DELETE',
-    headers: await getAuthHeaders(),
   });
   await handleResponse(res, 'Delete task');
 }
 
 export async function markTaskComplete(id: string, chosenStore?: string | null, rating?: number | null): Promise<void> {
-  const res = await fetch(`${API_URL}/api/tasks/${id}`, {
+  const res = await apiFetch(`/api/tasks/${id}`, {
     method: 'PATCH',
-    headers: await getAuthHeaders(),
     body: JSON.stringify({
       status: 'completed',
       chosen_store: chosenStore || null,
@@ -135,20 +197,25 @@ export async function markTaskComplete(id: string, chosenStore?: string | null, 
 }
 
 export async function sendLocationCheck(lat: number, lng: number) {
-  const res = await fetch(`${API_URL}/location`, {
-    method: 'POST',
-    headers: await getAuthHeaders(),
-    body: JSON.stringify({ lat, lng }),
-  });
-  if (!res.ok) return null;
-  return res.json();
+  try {
+    const res = await apiFetch('/location', {
+      method: 'POST',
+      body: JSON.stringify({ lat, lng }),
+    });
+    if (!res.ok) return null;
+    return res.json();
+  } catch (e) {
+    if (e instanceof RegisteredSessionExpiredError || e instanceof GuestSessionExpiredError) {
+      throw e;
+    }
+    return null;
+  }
 }
 
 export async function sendMLFeedback(taskId: string, text: string, category: string, storeName: string | null, rating: number) {
   try {
-    const res = await fetch(`${API_URL}/api/feedback`, {
+    const res = await apiFetch('/api/feedback', {
       method: 'POST',
-      headers: await getAuthHeaders(),
       body: JSON.stringify({
         task_id: taskId,
         text,
@@ -168,9 +235,8 @@ export async function sendMLFeedback(taskId: string, text: string, category: str
 
 export async function predictCategory(text: string): Promise<string | null> {
   try {
-    const res = await fetch(`${API_URL}/api/predict`, {
+    const res = await apiFetch('/api/predict', {
       method: 'POST',
-      headers: await getAuthHeaders(),
       body: JSON.stringify({ text }),
     });
     if (!res.ok) return null;

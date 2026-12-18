@@ -276,6 +276,8 @@ npm start
 > | `PORT` | HTTP port for Express gateway (defaults to `3000`) |
 > | `DATABASE_URL` | PostgreSQL connection string |
 > | `JWT_SECRET` | Secret key used to sign and verify mobile and guest JWTs (minimum 32 characters in production) |
+> | `JWT_ACCESS_TTL` | Expiry duration for mobile access JWTs (defaults to `1h`) |
+> | `JWT_GUEST_TTL` | Expiry duration for guest session JWTs (defaults to `7d`) |
 > | `CLERK_SECRET_KEY` | Secret key for verifying web dashboard Clerk sessions |
 > | `ML_SERVICE_URL` | URL to the FastAPI microservice (defaults to `http://localhost:5001`) |
 > | `ML_INTERNAL_KEY` | Shared internal secret sent via `X-Internal-Key` when calling the ML service |
@@ -314,7 +316,7 @@ cd mobile && npm install && npx expo start
 
 `server/Dockerfile` and `ml/Dockerfile` are unbuilt container definitions designed to run as non-root users (`node` and `appuser`) with no secrets baked in. Supply runtime environment variables from the host platform:
 
-- **`server` image (`server/Dockerfile`, port `3000`)**: requires `NODE_ENV=production`, `DATABASE_URL`, `JWT_SECRET` (>= 32 chars), `ML_SERVICE_URL`, `ML_INTERNAL_KEY`, and `CORS_ORIGINS` (plus optional `CLERK_SECRET_KEY`, `OSRM_BASE_URL`, `OSRM_TRIP_BASE`, `ALLOW_LEGACY_GUEST_ID`, `LOG_LEVEL`, `TRUST_PROXY`).
+- **`server` image (`server/Dockerfile`, port `3000`)**: requires `NODE_ENV=production`, `DATABASE_URL`, `JWT_SECRET` (>= 32 chars), `ML_SERVICE_URL`, `ML_INTERNAL_KEY`, and `CORS_ORIGINS` (plus optional `JWT_ACCESS_TTL`, `JWT_GUEST_TTL`, `CLERK_SECRET_KEY`, `OSRM_BASE_URL`, `OSRM_TRIP_BASE`, `ALLOW_LEGACY_GUEST_ID`, `LOG_LEVEL`, `TRUST_PROXY`).
 - **`ml` image (`ml/Dockerfile`, port `5001`)**: trains models during image build under `GEOMIND_ENV=production` with baked-in NLTK corpora; requires `ML_INTERNAL_KEY` at runtime. Because the container filesystem is ephemeral, feedback appended to `ml/data/feedback_data.csv` does not persist across restarts.
 
 ---

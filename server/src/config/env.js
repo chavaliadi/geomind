@@ -10,12 +10,24 @@ function parseTrustProxy(val) {
   return val;
 }
 
+const durationRegex = /^[1-9]\d*(s|m|h|d|w)$/i;
+
 const envSchema = z
   .object({
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
     PORT: z.coerce.number().int().min(1).max(65535).default(3000),
     DATABASE_URL: z.string().min(1).optional(),
     JWT_SECRET: z.string().optional(),
+    JWT_ACCESS_TTL: z
+      .string()
+      .trim()
+      .regex(durationRegex, "JWT_ACCESS_TTL must be a duration like 15m or 1h")
+      .default("1h"),
+    JWT_GUEST_TTL: z
+      .string()
+      .trim()
+      .regex(durationRegex, "JWT_GUEST_TTL must be a duration like 1h or 7d")
+      .default("7d"),
     CLERK_SECRET_KEY: z.string().optional(),
     ML_SERVICE_URL: z.string().url().default("http://localhost:5001"),
     ML_INTERNAL_KEY: z.string().optional(),

@@ -12,15 +12,8 @@ const router = express.Router();
 const pool = new Pool({ connectionString: env.DATABASE_URL });
 
 const DUMMY_BCRYPT_HASH = "$2b$12$9sDWjo4834dv0Gd65CTwtuTU.ScQjKD5vE70ytU5JBXVmzJwfAKOu";
-const JWT_SIGN_OPTS_MOBILE = {
+const JWT_COMMON_SIGN_OPTS = {
   algorithm: "HS256",
-  expiresIn: "1h",
-  issuer: "geomind",
-  audience: "geomind-client",
-};
-const JWT_SIGN_OPTS_GUEST = {
-  algorithm: "HS256",
-  expiresIn: "7d",
   issuer: "geomind",
   audience: "geomind-client",
 };
@@ -43,11 +36,25 @@ function getJwtSecret() {
   return process.env.JWT_SECRET || env.JWT_SECRET;
 }
 
+function getAccessTtl() {
+  return process.env.JWT_ACCESS_TTL || env.JWT_ACCESS_TTL;
+}
+
+function getGuestTtl() {
+  return process.env.JWT_GUEST_TTL || env.JWT_GUEST_TTL;
+}
+
 const makeMobileToken = (userId, secret) =>
-  jwt.sign({ userId: String(userId), source: "mobile" }, secret, JWT_SIGN_OPTS_MOBILE);
+  jwt.sign({ userId: String(userId), source: "mobile" }, secret, {
+    ...JWT_COMMON_SIGN_OPTS,
+    expiresIn: getAccessTtl(),
+  });
 
 const makeGuestToken = (userId, secret) =>
-  jwt.sign({ userId: String(userId), source: "guest" }, secret, JWT_SIGN_OPTS_GUEST);
+  jwt.sign({ userId: String(userId), source: "guest" }, secret, {
+    ...JWT_COMMON_SIGN_OPTS,
+    expiresIn: getGuestTtl(),
+  });
 
 // POST /auth/guest
 router.post("/guest", (req, res) => {
