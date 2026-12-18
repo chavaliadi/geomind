@@ -18,6 +18,7 @@ FEEDBACK_DATA_PATH  = os.path.join(DATA_DIR, "feedback_data.csv")
 CLASSIFIER_PATH     = os.path.join(MODEL_DIR, "classifier.pkl")
 VECTORIZER_PATH     = os.path.join(MODEL_DIR, "vectorizer.pkl")
 PROTOTYPE_PATH      = os.path.join(MODEL_DIR, "prototypes.pkl")
+MODEL_META_PATH     = os.path.join(MODEL_DIR, "model_meta.json")
 
 
 # ─── Config Objects ──────────────────────────────────────────────────────────

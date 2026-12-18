@@ -5,7 +5,6 @@ import SmartBundle from './SmartBundle';
 import './Dashboard.css';
 
 const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:3000';
-const ML_URL  = process.env.REACT_APP_ML_URL || 'http://localhost:5001';
 
 const CATEGORY_COLORS = {
     grocery:  '#2ecc71',
@@ -43,7 +42,7 @@ const Dashboard = ({ tasks, stats, loading, onTasksUpdate, showToast }) => {
         setPredicting(true);
         const t = setTimeout(async () => {
             try {
-                const r = await axios.post(`${ML_URL}/predict`, { text: quickText.trim() });
+                const r = await axios.post(`${API_URL}/api/predict`, { text: quickText.trim() });
                 setSuggested(r.data.category);
             } catch { setSuggested(null); }
             finally  { setPredicting(false); }

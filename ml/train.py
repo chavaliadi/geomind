@@ -2,6 +2,7 @@
 # Run this file to train and export the classifier.
 # Output: models/classifier.pkl, models/vectorizer.pkl, models/prototypes.pkl
 
+import json
 import os
 import pandas as pd
 import joblib
@@ -15,12 +16,13 @@ from config import (
     FEEDBACK_DATA_PATH,
     CLASSIFIER_PATH,
     VECTORIZER_PATH,
+    MODEL_META_PATH,
     MODEL_DIR,
     TF_CONFIG,
     MODEL_CONFIG,
     CATEGORIES,
 )
-from preprocessing import clean_text
+from preprocessing import clean_text, get_preprocessing_fingerprint
 from similarity import build_prototype_bank
 
 
@@ -117,6 +119,11 @@ def train(df: pd.DataFrame):
     # Build prototype bank for cosine fallback
     print("\n📐 Building cosine similarity prototype bank...")
     build_prototype_bank(df, vectorizer)
+
+    meta = {"preprocessing_fingerprint": get_preprocessing_fingerprint()}
+    with open(MODEL_META_PATH, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    print(f"   → {MODEL_META_PATH}")
 
     return vectorizer, classifier, X_test, y_test
 

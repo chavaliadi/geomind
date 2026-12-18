@@ -1,14 +1,40 @@
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 
 const API_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:3000';
-const ML_URL  = process.env.EXPO_PUBLIC_ML_URL  || 'http://localhost:5001';
+const GUEST_TOKEN_KEY = 'geomind_guest_token';
 
 export let getAuthToken: (() => Promise<string | null>) | null = null;
 export const setTokenGetter = (getter: () => Promise<string | null>) => {
   getAuthToken = getter;
 };
 
-let cachedGuestId: string | null = null;
+let cachedGuestToken: string | null = null;
+
+async function getOrCreateGuestToken(): Promise<string> {
+  if (cachedGuestToken) return cachedGuestToken;
+
+  const stored = await SecureStore.getItemAsync(GUEST_TOKEN_KEY);
+  if (stored) {
+    cachedGuestToken = stored;
+    return stored;
+  }
+
+  const res = await fetch(`${API_URL}/auth/guest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) {
+    throw new Error(`Guest session initialization failed (${res.status})`);
+  }
+  const data = await res.json();
+  if (!data?.token) {
+    throw new Error('Guest session response missing token');
+  }
+  cachedGuestToken = data.token;
+  await SecureStore.setItemAsync(GUEST_TOKEN_KEY, data.token);
+  return data.token;
+}
 
 const getAuthHeaders = async (): Promise<Record<string, string>> => {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -20,14 +46,8 @@ const getAuthHeaders = async (): Promise<Record<string, string>> => {
     }
   }
 
-  if (!cachedGuestId) {
-    cachedGuestId = await AsyncStorage.getItem('geomind_guest_id');
-    if (!cachedGuestId) {
-      cachedGuestId = 'guest_' + Math.random().toString(36).substring(2, 15);
-      await AsyncStorage.setItem('geomind_guest_id', cachedGuestId);
-    }
-  }
-  headers['X-Guest-ID'] = cachedGuestId;
+  const guestToken = await getOrCreateGuestToken();
+  headers['Authorization'] = `Bearer ${guestToken}`;
   return headers;
 };
 
@@ -126,9 +146,9 @@ export async function sendLocationCheck(lat: number, lng: number) {
 
 export async function sendMLFeedback(taskId: string, text: string, category: string, storeName: string | null, rating: number) {
   try {
-    const res = await fetch(`${ML_URL}/feedback`, {
+    const res = await fetch(`${API_URL}/api/feedback`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await getAuthHeaders(),
       body: JSON.stringify({
         task_id: taskId,
         text,
@@ -148,11 +168,12 @@ export async function sendMLFeedback(taskId: string, text: string, category: str
 
 export async function predictCategory(text: string): Promise<string | null> {
   try {
-    const res = await fetch(`${ML_URL}/predict`, {
+    const res = await fetch(`${API_URL}/api/predict`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: await getAuthHeaders(),
       body: JSON.stringify({ text }),
     });
+    if (!res.ok) return null;
     const data = await res.json();
     return data.category || null;
   } catch { return null; }

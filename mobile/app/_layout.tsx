@@ -2,7 +2,7 @@ import { useEffect, createContext, useContext, useState } from 'react';
 import { Tabs } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { ActivityIndicator, View } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as SecureStore from 'expo-secure-store';
 import { setTokenGetter } from '../services/api';
 
 const ACTIVE   = '#0066FF';
@@ -42,8 +42,8 @@ export default function RootLayout() {
     (async () => {
       try {
         const [savedToken, savedUser] = await Promise.all([
-          AsyncStorage.getItem(TOKEN_KEY),
-          AsyncStorage.getItem(USER_KEY),
+          SecureStore.getItemAsync(TOKEN_KEY),
+          SecureStore.getItemAsync(USER_KEY),
         ]);
         if (savedToken && savedUser) {
           setToken(savedToken);
@@ -59,15 +59,18 @@ export default function RootLayout() {
   }, []);
 
   const signIn = async (newToken: string, newUser: AuthUser) => {
-    await AsyncStorage.setItem(TOKEN_KEY, newToken);
-    await AsyncStorage.setItem(USER_KEY, JSON.stringify(newUser));
+    await SecureStore.setItemAsync(TOKEN_KEY, newToken);
+    await SecureStore.setItemAsync(USER_KEY, JSON.stringify(newUser));
     setToken(newToken);
     setUser(newUser);
     setTokenGetter(() => Promise.resolve(newToken));
   };
 
   const signOut = async () => {
-    await AsyncStorage.multiRemove([TOKEN_KEY, USER_KEY]);
+    await Promise.all([
+      SecureStore.deleteItemAsync(TOKEN_KEY),
+      SecureStore.deleteItemAsync(USER_KEY),
+    ]);
     setToken(null);
     setUser(null);
     setTokenGetter(() => Promise.resolve(null));

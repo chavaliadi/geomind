@@ -66,7 +66,6 @@ export default function TaskDetail({ apiUrl, showToast }) {
     const { id } = useParams();
     const navigate = useNavigate();
     const API_URL = apiUrl || process.env.REACT_APP_API_URL || 'http://localhost:3000';
-    const ML_URL = process.env.REACT_APP_ML_URL || 'http://localhost:5001';
     const notify = showToast || console.log;
 
     const [task, setTask] = useState(null);
@@ -186,13 +185,13 @@ export default function TaskDetail({ apiUrl, showToast }) {
                 chosen_store: chosenStore?.name || null,
                 rating,
             }).catch(() => {});
-            // Send ML feedback for periodic retraining
-            await axios.post(`${ML_URL}/feedback`, {
+            // Send ML feedback through authenticated API gateway
+            await axios.post(`${API_URL}/api/feedback`, {
                 text: task.raw_text || task.text,
                 chosen_store: chosenStore?.name || null,
                 chosen_category: task.category,
                 rating,
-                task_id: task.id,
+                task_id: String(task.id),
             }).catch(() => {});
             notify(`🌟 Task marked done! Rating (${rating}⭐) sent to ML. Thanks!`, 'success');
             setShowDoneModal(false);

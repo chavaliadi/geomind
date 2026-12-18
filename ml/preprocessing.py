@@ -1,5 +1,7 @@
 # preprocessing.py — GeoMind Text Cleaning Pipeline
 
+import hashlib
+import json
 import os
 import re
 
@@ -37,15 +39,43 @@ def _resource_available(resource: str) -> bool:
         return False
 
 
-_HAS_STOPWORDS = _resource_available("stopwords")
-_HAS_WORDNET = _resource_available("wordnet") and _resource_available("omw-1.4")
+def _initialize_pipeline():
+    has_stopwords = _resource_available("stopwords")
+    has_wordnet = _resource_available("wordnet") and _resource_available("omw-1.4")
 
-if _HAS_STOPWORDS:
-    _STOP_WORDS = set(w for w in stopwords.words("english") if w not in _KEEP_WORDS)
-else:
-    _STOP_WORDS = set(w for w in _FALLBACK_STOP_WORDS if w not in _KEEP_WORDS)
+    if (
+        os.getenv("GEOMIND_ENV") == "production"
+        and os.getenv("GEOMIND_ALLOW_FALLBACK") != "1"
+        and not (has_stopwords and has_wordnet)
+    ):
+        raise RuntimeError(
+            "Required NLTK corpora (stopwords, wordnet, omw-1.4) are missing in production. "
+            "Bake them into NLTK_DATA or set GEOMIND_ALLOW_FALLBACK=1."
+        )
 
-_LEMMATIZER = WordNetLemmatizer() if WordNetLemmatizer and _HAS_WORDNET else None
+    if has_stopwords:
+        stop_words = set(w for w in stopwords.words("english") if w not in _KEEP_WORDS)
+    else:
+        stop_words = set(w for w in _FALLBACK_STOP_WORDS if w not in _KEEP_WORDS)
+
+    lemmatizer = WordNetLemmatizer() if WordNetLemmatizer and has_wordnet else None
+    return has_stopwords, has_wordnet, stop_words, lemmatizer
+
+
+_HAS_STOPWORDS, _HAS_WORDNET, _STOP_WORDS, _LEMMATIZER = _initialize_pipeline()
+
+
+def get_preprocessing_fingerprint() -> str:
+    """Return a deterministic SHA-256 fingerprint of the active preprocessing configuration."""
+    payload = {
+        "version": 1,
+        "has_stopwords": _HAS_STOPWORDS,
+        "has_wordnet": _HAS_WORDNET,
+        "stopwords_sorted": sorted(_STOP_WORDS),
+        "keep_words_sorted": sorted(_KEEP_WORDS),
+    }
+    encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _normalize_text(text: str) -> str:
