@@ -229,7 +229,7 @@ Listed plainly because they determine whether this is useful to you.
 
 **Urgency time-decay is inert.** The scorer implements an age-based boost (+0.10 at 3 days, +0.20 at 7), but the server never passes `created_at`, and urgency is computed once at task creation when age is always zero. The code path exists and is unreachable.
 
-**Feedback never retrains anything.** Client corrections append to `ml/data/feedback_data.csv`. `train.py` can ingest that file, but no scheduler, worker, or endpoint ever invokes it. Retraining is a manual offline step.
+**Feedback never retrains anything (and ML container storage is ephemeral).** Client corrections route through the gateway (`POST /api/feedback`) and append to `ml/data/feedback_data.csv`. `train.py` can ingest that file, but retraining is strictly a manual offline step (no scheduler, worker, or endpoint ever triggers it). In container deployments, the ML container's filesystem is ephemeral, so anything written to `ml/data/feedback_data.csv` is lost on restart.
 
 **`/location` issues N+1 queries.** Pending tasks are evaluated in a loop, each doing its own SELECT, UPDATE, and INSERT. At 50 pending tasks that's ~150 round-trips per location ping. Needs rewriting as a single batched query with a `LATERAL` join.
 
@@ -237,11 +237,9 @@ Listed plainly because they determine whether this is useful to you.
 
 **External services are demo infrastructure.** Public Overpass endpoints and the OSRM demo server are community resources with usage limits that forbid production or commercial traffic. Any real deployment needs self-hosted OSRM (Docker + a regional `.osm.pbf` extract) and either a self-hosted Overpass instance or a commercial POI provider.
 
-**Test coverage is thin.** 10 tests covering the OSRM fallback path and the proximity query. No frontend, mobile, or ML tests.
+**Test coverage is focused on unit, characterization, security, and ML checks.** Server unit, characterization, and security tests run with mocked Postgres/external HTTP when local DB is unavailable; ML tests cover `X-Internal-Key` auth, Pydantic validation, and preprocessing skew. Frontend and mobile have no automated test suites yet.
 
-**The ML `/feedback` endpoint ([`ml/app.py:207-220`](ml/app.py#L207-L220)) appends raw request bodies to the training CSV with no authentication and no validation.** Anything that can reach port 5001 can write arbitrary rows into training data.
-
-**The ML service reports status "ok" on `/health` even when model pickles failed to load.** Only `/predict` reveals the failure, via HTTP 503.
+**ML endpoints require `X-Internal-Key` via the gateway.** Direct browser/mobile calls to port 5001 were replaced with authenticated gateway routes (`POST /api/predict`, `POST /api/feedback`), and `/health` reports `"degraded"` when model artifacts or preprocessing metadata fail to load.
 
 **`GET /api/smart-bundle` returns `route: null` when zero stores are found across all categories.** This is intended behaviour — there is no route to return — not the OSRM failure case, which always falls back to straight-line distance.
 
@@ -271,17 +269,22 @@ npm install
 npm start
 ```
 
-> **Note on environment configuration:** `server/.env.example` is not present in the repository, so `cp .env.example .env` will fail. Create `server/.env` manually with the following variables:
+> **Note on environment configuration:** Copy `server/.env.example` to `server/.env` and fill in values for your environment:
 >
 > | Variable | Description |
 > |---|---|
 > | `PORT` | HTTP port for Express gateway (defaults to `3000`) |
-> | `DATABASE_URL` | PostgreSQL connection string (e.g. `postgresql://postgres:postgres@localhost:5434/geomind`) |
-> | `JWT_SECRET` | Secret key used to sign and verify mobile client tokens. **Mandatory** — mobile registration and login return 503 if omitted |
+> | `DATABASE_URL` | PostgreSQL connection string |
+> | `JWT_SECRET` | Secret key used to sign and verify mobile and guest JWTs (minimum 32 characters in production) |
 > | `CLERK_SECRET_KEY` | Secret key for verifying web dashboard Clerk sessions |
 > | `ML_SERVICE_URL` | URL to the FastAPI microservice (defaults to `http://localhost:5001`) |
+> | `ML_INTERNAL_KEY` | Shared internal secret sent via `X-Internal-Key` when calling the ML service |
 > | `OSRM_BASE_URL` | Base URL for OSRM driving service (defaults to public demo server) |
 > | `OSRM_TRIP_BASE` | Base URL for OSRM `/trip` TSP endpoint (defaults to public demo server) |
+> | `CORS_ORIGINS` | Comma-separated exact allowed origins (required in production) |
+> | `ALLOW_LEGACY_GUEST_ID` | Set to `true` only to temporarily accept legacy `X-Guest-ID` headers (`false` by default) |
+> | `LOG_LEVEL` | Pino log level (defaults to `info`) |
+> | `TRUST_PROXY` | Express `trust proxy` setting (`false`, `true`, or hop count) |
 
 ### ML service
 
@@ -306,6 +309,13 @@ cd web && npm install && npm start
 ```bash
 cd mobile && npm install && npx expo start
 ```
+
+### Deploying (Containers)
+
+`server/Dockerfile` and `ml/Dockerfile` are unbuilt container definitions designed to run as non-root users (`node` and `appuser`) with no secrets baked in. Supply runtime environment variables from the host platform:
+
+- **`server` image (`server/Dockerfile`, port `3000`)**: requires `NODE_ENV=production`, `DATABASE_URL`, `JWT_SECRET` (>= 32 chars), `ML_SERVICE_URL`, `ML_INTERNAL_KEY`, and `CORS_ORIGINS` (plus optional `CLERK_SECRET_KEY`, `OSRM_BASE_URL`, `OSRM_TRIP_BASE`, `ALLOW_LEGACY_GUEST_ID`, `LOG_LEVEL`, `TRUST_PROXY`).
+- **`ml` image (`ml/Dockerfile`, port `5001`)**: trains models during image build under `GEOMIND_ENV=production` with baked-in NLTK corpora; requires `ML_INTERNAL_KEY` at runtime. Because the container filesystem is ephemeral, feedback appended to `ml/data/feedback_data.csv` does not persist across restarts.
 
 ---
 

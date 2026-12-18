@@ -11,7 +11,7 @@ Hardening GeoMind for production readiness across the Express gateway, FastAPI M
 |---|---|---|---|
 | A | Existing GeoMind prototype | Foundation | existing |
 | 1 | Phase 0 baseline audit and characterization tests | Phase 0 | done |
-| 2 | Phase 1 security hardening across gateway, ML, and clients | Phase 1 | in-progress |
+| 2 | Phase 1 security hardening across gateway, ML, and clients | Phase 1 | done |
 | 3 | Phase 2 backend modularization, migrations, and CI | Phase 2 | planned |
 
 ## Existing context
@@ -30,15 +30,15 @@ Record baseline test results, scan git history for leaked secrets, write `docs/s
 
 ## Phase 1: Security
 
-### 2. Phase 1 security hardening · in-progress
+### 2. Phase 1 security hardening · done
 Replace header only guest trust with signed guest JWTs, harden JWT verification and auth routes, add Helmet, rate limiting, Zod validation, strict production CORS, ML service lockdown with internal key and gateway proxy, preprocessing fingerprint checks, Pino redaction, `DELETE /api/me`, `ST_MakePoint` queries, repo hygiene, dependency audit fixes, Expo SecureStore migration, security tests, and unbuilt Dockerfiles.
 **Done when:** all Phase 1 items (1.1 through 1.15) are implemented, all server and ML tests pass, `docs/security-audit.md` statuses are updated, and no container commands were run locally.
 - [x] Design it (spec): `/architect phase-1-security`
-- [ ] Build it: `/develop phase-1-security`
-  - [ ] Harden server auth, validation, rate limits, CORS, logging, and SQL
-  - [ ] Lock down ML service and update web and mobile clients
-  - [ ] Repo hygiene, dependency audits, security tests, and Dockerfiles
-- [ ] Test it: `/test phase-1-security`
+- [x] Build it: `/develop phase-1-security`
+  - [x] Harden server auth, validation, rate limits, CORS, logging, and SQL
+  - [x] Lock down ML service and update web and mobile clients
+  - [x] Repo hygiene, dependency audits, security tests, and Dockerfiles
+- [x] Test it: `/test phase-1-security`
 Spec 0001 · code in `server/`, `ml/`, `web/`, `mobile/`
 
 ## Phase 2: Backend structure
