@@ -139,49 +139,56 @@ test("bundles optimizeRoute returns valid ordered route when OSRM fails (mocked 
 
 test("proximity query matches expected places on known seeded fixture", async (t) => {
   const { Pool } = require("pg");
+  const jwt = require("jsonwebtoken");
+  const request = require("supertest");
   const testDbUrl = process.env.DATABASE_URL || "postgresql://postgres:postgres@localhost:5434/geomind";
-  const pool = new Pool({ connectionString: testDbUrl, connectionTimeoutMillis: 1500 });
+  const checkPool = new Pool({ connectionString: testDbUrl, connectionTimeoutMillis: 1500 });
 
   let client;
   try {
-    client = await pool.connect();
+    client = await checkPool.connect();
   } catch (err) {
+    await checkPool.end();
+    if (process.env.REQUIRE_DB_TESTS === "1") {
+      throw err;
+    }
     t.skip(`Skipping proximity DB test: local database not reachable (${err.message})`);
-    await pool.end();
     return;
   }
 
+  process.env.DATABASE_URL = testDbUrl;
+  process.env.JWT_SECRET = process.env.JWT_SECRET || "route-utils-test-secret-at-least-32-chars!";
+  const app = require("../src/app");
+  const { closePool } = require("../src/db/pool");
+  const testUserId = `route_utils_${Date.now()}`;
+  const token = jwt.sign(
+    { userId: testUserId, source: "mobile" },
+    process.env.JWT_SECRET,
+    { algorithm: "HS256", expiresIn: "1h", issuer: "geomind", audience: "geomind-client" }
+  );
+
   try {
-    // Proximity query from server/index.js:248-265
-    // Test location: Kanpur Road (25.4322, 81.7707)
-    const result = await client.query(
-      `SELECT name,
-              ROUND(ST_Distance(
-                geom,
-                ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')')
-              )) AS distance_m
-       FROM places
-       WHERE category = $3
-         AND (user_id = $5 OR user_id IS NULL)
-         AND ST_DWithin(
-           geom,
-           ST_GeogFromText('POINT(' || $1 || ' ' || $2 || ')'),
-           $4
-         )
-       ORDER BY distance_m ASC
-       LIMIT 1`,
-      [81.7707, 25.4322, "grocery", 1000, "test_user"]
+    await client.query(
+      `INSERT INTO places (user_id, name, category, geom) VALUES
+         ($1, 'Kanpur Road Test Grocery', 'grocery', ST_SetSRID(ST_MakePoint(81.7707, 25.4322), 4326)::geography),
+         ($1, 'Civil Lines Far Grocery', 'grocery', ST_SetSRID(ST_MakePoint(81.8340, 25.4540), 4326)::geography)`,
+      [testUserId]
     );
 
-    assert.ok(result.rows.length > 0, "Expected at least one nearby grocery store");
-    assert.ok(
-      result.rows[0].name.includes("Kanpur Road") || result.rows[0].name.includes("Synthetic"),
-      `Expected Kanpur Road store or synthetic match, got: ${result.rows[0].name}`
-    );
-    assert.ok(result.rows[0].distance_m <= 1000, "Matched store must be within radius");
+    const res = await request(app)
+      .get("/nearby?lat=25.4322&lng=81.7707&category=grocery&radius=1000")
+      .set("Authorization", `Bearer ${token}`);
+
+    assert.equal(res.status, 200);
+    assert.ok(Array.isArray(res.body));
+    assert.equal(res.body.length, 1);
+    assert.equal(res.body[0].name, "Kanpur Road Test Grocery");
+    assert.ok(res.body[0].distance <= 50, `Expected <= 50m, got ${res.body[0].distance}`);
   } finally {
+    await client.query(`DELETE FROM places WHERE user_id = $1`, [testUserId]);
     client.release();
-    await pool.end();
+    await checkPool.end();
+    await closePool();
   }
 });
 

@@ -6,7 +6,10 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "migrate:up": "node-pg-migrate up -m db/migrations",
+    "migrate:down": "node-pg-migrate down -m db/migrations",
+    "migrate:fake": "node-pg-migrate up -m db/migrations --fake"
   },
   "keywords": [],
   "author": "",
@@ -21,6 +24,7 @@
     "express-rate-limit": "^8.7.6",
     "helmet": "^9.0.0",
     "jsonwebtoken": "^9.0.3",
+    "node-pg-migrate": "^9.0.1",
     "pg": "^8.18.0",
     "pino": "^10.4.0",
     "zod": "^4.6.7"

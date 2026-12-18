@@ -256,10 +256,17 @@ Node 18+ · Python 3.9+ · PostgreSQL with PostGIS
 
 ```bash
 createdb geomind
-psql -d geomind -c "CREATE EXTENSION IF NOT EXISTS postgis;"
-psql -d geomind -f server/migrations/001_phase1_smart_errand.sql
+cd server && DATABASE_URL=postgresql://user:pass@localhost:5432/geomind npm run migrate:up
 psql -d geomind -f server/seed.sql
 ```
+
+If you are adopting `node-pg-migrate` on an **existing** database that already has tables from `seed.sql`, `001_phase1_smart_errand.sql`, and earlier runtime DDL, mark the baseline migrations as applied without modifying existing columns or data:
+
+```bash
+cd server && DATABASE_URL=postgresql://user:pass@localhost:5432/geomind npm run migrate:fake
+```
+
+All baseline migrations in `server/db/migrations/` also use idempotent `IF NOT EXISTS` / `DO $$` guards.
 
 ### Backend
 
