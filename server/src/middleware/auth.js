@@ -1,7 +1,7 @@
 const jwt = require("jsonwebtoken");
 const { ClerkExpressWithAuth } = require("@clerk/clerk-sdk-node");
-const { env } = require("../src/config/env");
-const logger = require("../src/config/logger");
+const { env } = require("../config/env");
+const logger = require("../config/logger");
 
 const JWT_VERIFY_OPTIONS = {
   algorithms: ["HS256"],
@@ -28,9 +28,9 @@ function getJwtHeaderAlg(token) {
 
 /**
  * Dual auth middleware:
- *   1. If Authorization Bearer token verifies as a GeoMind HS256 JWT (source: mobile | guest)
- *   2. Optionally legacy X-Guest-ID header ONLY when ALLOW_LEGACY_GUEST_ID=true
- *   3. Otherwise Clerk session verification (when CLERK_SECRET_KEY is configured)
+ *   1. Authorization Bearer GeoMind HS256 JWT (source: mobile | guest)
+ *   2. Optional legacy X-Guest-ID header ONLY when ALLOW_LEGACY_GUEST_ID=true
+ *   3. Clerk session verification (when CLERK_SECRET_KEY is configured)
  */
 const protect = (req, res, next) => {
   const jwtSecret = process.env.JWT_SECRET || env.JWT_SECRET;

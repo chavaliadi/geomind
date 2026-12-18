@@ -2,14 +2,14 @@ const express = require("express");
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const { Pool } = require("pg");
-const { env } = require("../src/config/env");
-const logger = require("../src/config/logger");
-const { authCredentialsSchema, validate } = require("../src/middleware/validate");
-const { authEmailLimiter } = require("../src/middleware/rateLimit");
+const { pool } = require("../db/pool");
+const { env } = require("../config/env");
+const logger = require("../config/logger");
+const { authCredentialsSchema, validate } = require("../middleware/validate");
+const { authEmailLimiter } = require("../middleware/rateLimit");
 
-const router = express.Router();
-const pool = new Pool({ connectionString: env.DATABASE_URL });
+const authRouter = express.Router();
+const meRouter = express.Router();
 
 const DUMMY_BCRYPT_HASH = "$2b$12$9sDWjo4834dv0Gd65CTwtuTU.ScQjKD5vE70ytU5JBXVmzJwfAKOu";
 const JWT_COMMON_SIGN_OPTS = {
@@ -21,16 +21,6 @@ const JWT_COMMON_SIGN_OPTS = {
 if (!env.JWT_SECRET) {
   logger.warn("JWT_SECRET is not set; /auth endpoints cannot issue tokens until configured.");
 }
-
-// Ensure mobile_users table exists (deferred to migrations in Phase 2.2)
-pool.query(`
-  CREATE TABLE IF NOT EXISTS mobile_users (
-    id          SERIAL PRIMARY KEY,
-    email       TEXT UNIQUE NOT NULL,
-    password    TEXT NOT NULL,
-    created_at  TIMESTAMPTZ DEFAULT NOW()
-  )
-`).catch((err) => logger.error({ err: err.message }, "mobile_users table bootstrap failed"));
 
 function getJwtSecret() {
   return process.env.JWT_SECRET || env.JWT_SECRET;
@@ -57,7 +47,7 @@ const makeGuestToken = (userId, secret) =>
   });
 
 // POST /auth/guest
-router.post("/guest", (req, res) => {
+authRouter.post("/guest", (req, res) => {
   const secret = getJwtSecret();
   if (!secret) {
     return res.status(503).json({ error: "Guest auth is not configured on the server." });
@@ -69,7 +59,7 @@ router.post("/guest", (req, res) => {
 });
 
 // POST /auth/register
-router.post("/register", authEmailLimiter, validate(authCredentialsSchema), async (req, res) => {
+authRouter.post("/register", authEmailLimiter, validate(authCredentialsSchema), async (req, res) => {
   const { email, password } = req.body;
   const secret = getJwtSecret();
   if (!secret) {
@@ -99,7 +89,7 @@ router.post("/register", authEmailLimiter, validate(authCredentialsSchema), asyn
 });
 
 // POST /auth/login
-router.post("/login", authEmailLimiter, validate(authCredentialsSchema), async (req, res) => {
+authRouter.post("/login", authEmailLimiter, validate(authCredentialsSchema), async (req, res) => {
   const { email, password } = req.body;
   const secret = getJwtSecret();
   if (!secret) {
@@ -131,4 +121,27 @@ router.post("/login", authEmailLimiter, validate(authCredentialsSchema), async (
   }
 });
 
-module.exports = router;
+// DELETE /api/me
+meRouter.delete("/", async (req, res) => {
+  const userId = req.auth.userId;
+  try {
+    await pool.query(`DELETE FROM trigger_events WHERE user_id = $1`, [userId]);
+    await pool.query(`DELETE FROM user_habits WHERE user_id = $1`, [userId]);
+    await pool.query(`DELETE FROM smart_tasks WHERE user_id = $1`, [userId]);
+
+    if (userId.startsWith("mobile_")) {
+      const numericId = Number(userId.slice(7));
+      if (Number.isInteger(numericId) && numericId > 0) {
+        await pool.query(`DELETE FROM mobile_users WHERE id = $1`, [numericId]);
+      }
+    }
+
+    logger.info({ userId }, "Deleted user data");
+    res.json({ success: true });
+  } catch (err) {
+    logger.error({ err: err.message }, "Error deleting user data");
+    res.status(500).json({ error: "Failed to delete account data" });
+  }
+});
+
+module.exports = { authRouter, meRouter };
