@@ -109,6 +109,14 @@ test("PostGIS integration: /location, /nearby, /api/smart-bundle local stores, t
     assert.equal(bundleRes.body.bundles[0].best_store.name, "Prayagraj Near Grocery");
     assert.equal(bundleRes.body.bundles[0].best_store.source, "local_postgis");
 
+    // /location with swapped lat/lng must return empty — proves ST_MakePoint(lng, lat) order
+    const locSwapped = await request(app)
+      .post("/location")
+      .set("Authorization", `Bearer ${tokenA}`)
+      .send({ lat: 81.7707, lng: 25.4322 });
+    assert.equal(locSwapped.status, 200);
+    assert.deepEqual(locSwapped.body.batches, []);
+
     const locRes = await request(app)
       .post("/location")
       .set("Authorization", `Bearer ${tokenA}`)
@@ -117,6 +125,53 @@ test("PostGIS integration: /location, /nearby, /api/smart-bundle local stores, t
     assert.equal(locRes.body.batches.length, 1);
     assert.equal(locRes.body.batches[0].tasks[0].task_id, taskA1.body.id);
     assert.equal(locRes.body.batches[0].tasks[0].place, "Prayagraj Near Grocery");
+
+    // Already-triggered case: second /location call must return empty and not duplicate trigger_events
+    const locAlreadyTriggered = await request(app)
+      .post("/location")
+      .set("Authorization", `Bearer ${tokenA}`)
+      .send({ lat: 25.4322, lng: 81.7707 });
+    assert.equal(locAlreadyTriggered.status, 200);
+    assert.deepEqual(locAlreadyTriggered.body.batches, []);
+
+    const eventsForA1 = await pool.query(
+      `SELECT COUNT(*)::int AS c FROM trigger_events WHERE task_id = $1`,
+      [taskA1.body.id]
+    );
+    assert.equal(eventsForA1.rows[0].c, 1);
+
+    // Concurrent double call: two simultaneous /location requests cannot double-trigger the same task
+    await pool.query(
+      `INSERT INTO places (user_id, name, category, geom)
+       VALUES ($1, 'Prayagraj Near Pharmacy', 'pharmacy', ST_SetSRID(ST_MakePoint(81.7707, 25.4322), 4326)::geography)`,
+      [userAId]
+    );
+    const taskAPharmacy = await request(app)
+      .post("/api/tasks")
+      .set("Authorization", `Bearer ${tokenA}`)
+      .send({ text: "pick up asthma inhaler", priority: "high", category_override: "pharmacy" });
+    assert.equal(taskAPharmacy.status, 200);
+
+    const [conc1, conc2] = await Promise.all([
+      request(app)
+        .post("/location")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ lat: 25.4322, lng: 81.7707 }),
+      request(app)
+        .post("/location")
+        .set("Authorization", `Bearer ${tokenA}`)
+        .send({ lat: 25.4322, lng: 81.7707 }),
+    ]);
+    assert.equal(conc1.status, 200);
+    assert.equal(conc2.status, 200);
+    const triggeredCounts = [conc1.body.batches.length, conc2.body.batches.length].sort();
+    assert.deepEqual(triggeredCounts, [0, 1]);
+
+    const pharmacyEvents = await pool.query(
+      `SELECT COUNT(*)::int AS c FROM trigger_events WHERE task_id = $1`,
+      [taskAPharmacy.body.id]
+    );
+    assert.equal(pharmacyEvents.rows[0].c, 1);
 
     // 5. Complete a second task for User A so user_habits also has a row
     const taskA2 = await request(app)

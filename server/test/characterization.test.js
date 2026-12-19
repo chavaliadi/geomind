@@ -15,6 +15,7 @@ let queryHandler = async (sql) => {
   return { rows: [] };
 };
 const originalPoolQuery = Pool.prototype.query;
+const originalPoolConnect = Pool.prototype.connect;
 Pool.prototype.query = function mockedQuery(sql, paramsOrCb, maybeCb) {
   const cb = typeof paramsOrCb === "function" ? paramsOrCb : typeof maybeCb === "function" ? maybeCb : null;
   const params = Array.isArray(paramsOrCb) ? paramsOrCb : [];
@@ -24,6 +25,12 @@ Pool.prototype.query = function mockedQuery(sql, paramsOrCb, maybeCb) {
     return undefined;
   }
   return promise;
+};
+Pool.prototype.connect = async function mockedConnect() {
+  return {
+    query: this.query.bind(this),
+    release: () => {},
+  };
 };
 
 const request = require("supertest");
@@ -40,6 +47,7 @@ function makeAuthHeader(userId = "mobile_42") {
 
 test.after(() => {
   Pool.prototype.query = originalPoolQuery;
+  Pool.prototype.connect = originalPoolConnect;
 });
 
 test("characterization: /api/tasks create, list, patch, delete", async () => {
@@ -148,35 +156,29 @@ test("characterization: /location evaluates pending tasks and returns trigger ba
   const insertedEvents = [];
 
   queryHandler = async (sql, params) => {
-    if (sql.includes("FROM smart_tasks") && sql.includes("status = 'pending'")) {
+    if (sql.includes("CROSS JOIN LATERAL") && sql.includes("status = 'pending'")) {
       return {
         rows: [
           {
             id: 55,
             category: "grocery",
-            cooldown_minutes: 30,
-            triggered_at: null,
             priority: "high",
             raw_text: "buy milk",
             radius_meters: 1000,
             user_id: "mobile_42",
             urgency_score: 0.8,
+            place_name: "D-Mart Civil Lines",
+            distance_m: 180,
           },
         ],
       };
     }
-    if (sql.includes("MAX(triggered_at)")) {
-      return { rows: [] };
-    }
-    if (sql.includes("FROM places")) {
-      return { rows: [{ name: "D-Mart Civil Lines", distance_m: 180 }] };
-    }
-    if (sql.includes("UPDATE smart_tasks SET status = 'triggered'")) {
-      updatedIds.push(params[0]);
-      return { rows: [{ id: params[0] }] };
+    if (sql.includes("UPDATE smart_tasks") && sql.includes("RETURNING id")) {
+      updatedIds.push(...params[0]);
+      return { rows: params[0].map((id) => ({ id })) };
     }
     if (sql.includes("INSERT INTO trigger_events")) {
-      insertedEvents.push(params);
+      insertedEvents.push(JSON.parse(params[0]));
       return { rows: [{ id: 1 }] };
     }
     return { rows: [] };

@@ -15,6 +15,7 @@ let queryHandler = async (sql) => {
   return { rows: [] };
 };
 const originalPoolQuery = Pool.prototype.query;
+const originalPoolConnect = Pool.prototype.connect;
 Pool.prototype.query = function mockedQuery(sql, paramsOrCb, maybeCb) {
   const cb = typeof paramsOrCb === "function" ? paramsOrCb : typeof maybeCb === "function" ? maybeCb : null;
   const params = Array.isArray(paramsOrCb) ? paramsOrCb : [];
@@ -24,6 +25,12 @@ Pool.prototype.query = function mockedQuery(sql, paramsOrCb, maybeCb) {
     return undefined;
   }
   return promise;
+};
+Pool.prototype.connect = async function mockedConnect() {
+  return {
+    query: this.query.bind(this),
+    release: () => {},
+  };
 };
 
 const request = require("supertest");
@@ -41,6 +48,7 @@ function signToken(payload, opts = {}) {
 
 test.after(() => {
   Pool.prototype.query = originalPoolQuery;
+  Pool.prototype.connect = originalPoolConnect;
 });
 
 test("security: forged, alg:none, expired, and wrong-claim JWTs are rejected with 401", async () => {
