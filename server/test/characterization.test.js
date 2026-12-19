@@ -7,7 +7,7 @@ const { Pool } = require("pg");
 const TEST_JWT_SECRET = process.env.JWT_SECRET || "test-secret-key-must-be-at-least-32-chars!";
 process.env.JWT_SECRET = TEST_JWT_SECRET;
 
-// Stub Pool.prototype.query before requiring ../index so boot-time queries do not open DB sockets
+// Stub Pool.prototype.query before requiring ../src/app so boot-time queries do not open DB sockets
 let queryHandler = async (sql) => {
   if (sql.includes("SELECT NOW()")) {
     return { rows: [{ now: new Date().toISOString() }] };
@@ -34,7 +34,7 @@ Pool.prototype.connect = async function mockedConnect() {
 };
 
 const request = require("supertest");
-const app = require("../index");
+const app = require("../src/app");
 
 function makeAuthHeader(userId = "mobile_42") {
   const token = jwt.sign(

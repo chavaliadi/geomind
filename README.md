@@ -75,34 +75,34 @@ graph TD
 ### Component responsibilities
 
 **Server gateway (`server/`)**
-Responsible for client authentication, task CRUD operations, live location proximity triggering, and orchestrating the smart bundle recommendation pipeline. It serves as the single entry point for both web and mobile clients, handling communication with PostgreSQL, delegating NLP categorization to the FastAPI service, querying live OpenStreetMap nodes via Overpass, and requesting TSP routes from OSRM.
-- **Main files:** [`server/index.js`](server/index.js), [`server/middleware/auth.js`](server/middleware/auth.js), [`server/routes/bundles.js`](server/routes/bundles.js), [`server/routes/route.js`](server/routes/route.js), [`server/routes/auth.js`](server/routes/auth.js)
-- **Protocols:** Inbound HTTP/REST on port 3000 (JSON); outbound PostgreSQL wire protocol via `pg` connection pool; outbound HTTP to FastAPI (:5001), Overpass API, and OSRM demo server.
-- **Reader note:** The server executes dynamic DDL queries on startup in `server/index.js` and `server/routes/auth.js` (`CREATE TABLE IF NOT EXISTS trigger_events`, `CREATE TABLE IF NOT EXISTS mobile_users`, and column migrations on `user_habits`), meaning parts of the schema are instantiated by server initialization rather than migration scripts.
+Responsible for client authentication, task CRUD operations, live location proximity triggering, ML gateway proxying (`/api/predict`, `/api/feedback`), and orchestrating the smart bundle recommendation pipeline. It serves as the single entry point for both web and mobile clients, handling communication with PostgreSQL via a single shared pool, delegating NLP categorization to the FastAPI service with `X-Internal-Key`, querying live OpenStreetMap nodes via Overpass, and requesting TSP routes from OSRM.
+- **Main files:** [`server/src/app.js`](server/src/app.js), [`server/src/server.js`](server/src/server.js), [`server/src/db/pool.js`](server/src/db/pool.js), [`server/src/middleware/auth.js`](server/src/middleware/auth.js), [`server/src/routes/bundles.js`](server/src/routes/bundles.js), [`server/src/routes/route.js`](server/src/routes/route.js), [`server/src/routes/auth.js`](server/src/routes/auth.js), [`server/src/services/trigger.js`](server/src/services/trigger.js)
+- **Protocols:** Inbound HTTP/REST on port 3000 (JSON); outbound PostgreSQL wire protocol via `pg` connection pool (`statement_timeout: 10000`); outbound HTTP to FastAPI (:5001), Overpass API, and OSRM demo server.
+- **Reader note:** Schema instantiation is managed through idempotent `node-pg-migrate` migrations in `server/db/migrations/` (no runtime DDL on startup).
 
 **ML service (`ml/`)**
 Responsible for predicting task categories (`grocery`, `pharmacy`, `clothing`, `general`) and scoring task urgency (0.0 to 1.0) from raw task strings. It runs an offline-trained TF-IDF vectorizer and Logistic Regression pipeline with a centroid similarity fallback for low-confidence inferences, and records user corrections to disk.
 - **Main files:** [`ml/app.py`](ml/app.py), [`ml/train.py`](ml/train.py), [`ml/preprocessing.py`](ml/preprocessing.py), [`ml/similarity.py`](ml/similarity.py), [`ml/evaluate.py`](ml/evaluate.py), [`ml/config.py`](ml/config.py)
-- **Protocols:** Inbound HTTP/REST on port 5001 via FastAPI/Uvicorn (JSON).
-- **Reader note:** Model binaries (`.pkl`) are not committed to git and are not trained automatically on startup. If `train.py` has not been run manually, the service boots, reports `status: "ok"` on `/health`, but returns 503 on `/predict`, causing the Express gateway to silently default all tasks to `"general"`.
+- **Protocols:** Inbound HTTP/REST on port 5001 via FastAPI/Uvicorn (JSON), authenticated via `X-Internal-Key` (`secrets.compare_digest`).
+- **Reader note:** Model binaries (`.pkl`) are not committed to git and are not trained automatically on startup. If `train.py` has not been run manually (or if `model_meta.json`'s preprocessing fingerprint mismatches), the service boots, reports `status: "degraded"` on `/health`, and returns 503 on `/predict`, causing the Express gateway to fall back to keyword matching / `"general"`.
 
 **Web dashboard (`web/`)**
 Responsible for providing a desktop management interface for tasks, errand bundles, interactive Leaflet route visualization, and historical analytics.
 - **Main files:** [`web/src/App.jsx`](web/src/App.jsx), [`web/src/components/TaskManager.jsx`](web/src/components/TaskManager.jsx), [`web/src/components/SmartBundle.jsx`](web/src/components/SmartBundle.jsx), [`web/src/components/GeoMap.jsx`](web/src/components/GeoMap.jsx), [`web/src/components/Dashboard.jsx`](web/src/components/Dashboard.jsx)
-- **Protocols:** Inbound user browser interactions; outbound HTTPS to Express gateway (:3000) using Axios with Clerk session bearer tokens; outbound HTTPS to CartoDB tile servers for map tiles.
+- **Protocols:** Inbound user browser interactions; outbound HTTPS to Express gateway (:3000) using Axios with Clerk session bearer tokens (including `/api/predict` and `/api/feedback`); outbound HTTPS to CartoDB tile servers for map tiles.
 - **Reader note:** Web authentication relies completely on Clerk UI components and third-party servers; unauthenticated users cannot access core web dashboard features without an active Clerk session.
 
 **Mobile client (`mobile/`)**
-Responsible for errand management on iOS and Android devices, providing task creation with client-side ML suggestions, a task list with batch actions, and store inspection.
+Responsible for errand management on iOS and Android devices, providing task creation with gateway-backed ML suggestions, a task list with batch actions, and store inspection.
 - **Main files:** [`mobile/app/_layout.tsx`](mobile/app/_layout.tsx), [`mobile/app/index.tsx`](mobile/app/index.tsx), [`mobile/app/tasks/index.tsx`](mobile/app/tasks/index.tsx), [`mobile/app/tasks/[id].tsx`](mobile/app/tasks/[id].tsx), [`mobile/services/api.ts`](mobile/services/api.ts)
-- **Protocols:** Outbound HTTP to Express gateway (:3000) and ML service (:5001) using Fetch API with custom JWT or `X-Guest-ID` headers.
-- **Reader note:** `mobile/services/api.ts` defaults to `http://localhost:3000` and `http://localhost:5001`, so the app will not reach the backend from a physical device or Android emulator without setting `.env` to the host machine's LAN IP. Additionally, maps are rendered by injecting an HTML string with Leaflet into a `react-native-webview` rather than using native map components.
+- **Protocols:** Outbound HTTP to Express gateway (:3000) using Fetch API with signed mobile or guest JWTs (`Authorization: Bearer ...`) stored in `expo-secure-store`.
+- **Reader note:** `mobile/services/api.ts` defaults to `http://localhost:3000`, so the app will not reach the backend from a physical device or Android emulator without setting `EXPO_PUBLIC_API_URL` in `.env` to the host machine's LAN IP. Additionally, maps are rendered by injecting an HTML string with Leaflet into a `react-native-webview` rather than using native map components.
 
 **Database layer (`PostgreSQL + PostGIS`)**
-Responsible for persistent storage of tasks, seeded and discovered places, trigger event audit logs, user store preferences, and spatial proximity calculations.
-- **Main files:** [`server/migrations/001_phase1_smart_errand.sql`](server/migrations/001_phase1_smart_errand.sql), [`server/seed.sql`](server/seed.sql)
+Responsible for persistent storage of tasks, seeded and discovered places, trigger event audit logs, user store preferences, mobile user accounts, and spatial proximity calculations.
+- **Main files:** [`server/db/migrations/`](server/db/migrations), [`server/seed.sql`](server/seed.sql)
 - **Protocols:** PostgreSQL wire protocol (default port 5432 / Docker port 5434).
-- **Reader note:** Geographic distance calculations in meters run directly on `geography(Point, 4326)` columns backed by a GIST spatial index (`idx_places_geom`).
+- **Reader note:** Geographic distance calculations in meters run directly on `geography(Point, 4326)` columns backed by a GIST spatial index (`idx_places_geom`) using `ST_SetSRID(ST_MakePoint(lng, lat), 4326)::geography`.
 
 ---
 
@@ -115,37 +115,37 @@ Here is the concrete trace of a user entering *"pick up asthma inhaler before di
        │
        │ 1. POST /api/tasks { text: "pick up asthma inhaler before dinner", priority: "medium" }
        ▼
-[server/middleware/auth.js:18-47]
-       │ 2. Dual-auth: checks Bearer JWT -> X-Guest-ID -> Clerk session. Sets req.auth = { userId }.
+[server/src/middleware/auth.js]
+       │ 2. Dual-auth: verifies HS256 JWT (mobile or guest) -> or Clerk session. Sets req.auth = { userId }.
        ▼
-[server/index.js:144-308 (taskCreateHandler)]
+[server/src/routes/tasks.js -> server/src/services/ml.js]
        │
-       │ 3. Category omitted -> fires parallel HTTP requests (lines 180-234):
-       ├───► POST :5001/predict { text }  ──► [ml/app.py:153-176]
+       │ 3. Category omitted -> fires parallel internal-key requests:
+       ├───► POST :5001/predict { text }  ──► [ml/app.py]
        │                                         Vectorize -> LogisticRegression -> returns "pharmacy" (conf >= 0.60).
        │                                         [Fallback: if conf < 0.60, cosine similarity centroid check runs].
-       │                                         [Silent failure: if models missing, /predict returns 503 and
-       │                                          gateway silently defaults category to "general" (index.js:192-212)].
+       │                                         [Fallback: if models missing, /predict returns 503 and
+       │                                          gateway uses keyword fallback / "general"].
        │
-       └───► POST :5001/urgency { text }  ──► [ml/app.py:143-150]
+       └───► POST :5001/urgency { text }  ──► [ml/app.py]
                                                  Regex tier match: "inhaler" triggers Tier 2 (+0.30 score).
                                                  [created_at is not passed by gateway; time decay is bypassed].
        │
        │ 4. INSERT INTO smart_tasks (user_id, raw_text, category, priority, status, radius_meters, urgency_score)
-       │    VALUES ($1, $2, 'pharmacy', 'medium', 'pending', 1000, 0.30) (lines 237-247).
+       │    VALUES ($1, $2, 'pharmacy', 'medium', 'pending', 1000, 0.30).
        ▼
 [Later: User opens bundle view]
        │
        │ 5. GET /api/smart-bundle?lat=25.4322&lng=81.7707&radius=2000
        ▼
-[server/routes/bundles.js:250-392]
-       │ 6. Loads pending tasks for user (lines 269-275) -> grouped into category 'pharmacy'.
-       │ 7. Loads store habit history from user_habits (lines 70-87).
-       │ 8. Global 8s deadline starts: const overpassCtrl = new AbortController() (lines 290-293).
-       │    Fires Overpass query for pharmacies within 2000m (lines 294-308).
-       │    [Fallback: on Overpass timeout or failure, lines 304 query local PostGIS places table via ST_DWithin].
-       │ 9. Ranks candidate stores via min(1.0, visits * 0.15 + max(0, rating - 3) * 0.2) (lines 89-104).
-       │10. If >= 2 stops with stores, calls OSRM /trip with 10s timeout (lines 201-247).
+[server/src/routes/bundles.js]
+       │ 6. Loads pending tasks for user -> grouped into category 'pharmacy'.
+       │ 7. Loads store habit history from user_habits.
+       │ 8. Global 8s deadline starts: const overpassCtrl = new AbortController().
+       │    Fires Overpass query for pharmacies within 2000m.
+       │    [Fallback: on Overpass timeout or failure, queries local PostGIS places table via ST_DWithin].
+       │ 9. Ranks candidate stores via min(1.0, visits * 0.15 + max(0, rating - 3) * 0.2).
+       │10. If >= 2 stops with stores, calls OSRM /trip with 10s timeout.
        │    [Fallback: on OSRM timeout or non-200, returns Haversine straight-line route with osrm_used: false].
        │    [Single stop: returns direct distance estimate without calling external router].
        │    [Zero stores found across all categories: returns route: null].
@@ -160,13 +160,17 @@ Dependencies read directly from `server/package.json`, `ml/requirements.txt`, `w
 
 | Technology | Version | What it does here | Tradeoff |
 |---|---|---|---|
-| **express** | `^5.2.1` | HTTP web framework and REST API routing gateway in `server/` | Express 5 has async error handling, but the middleware ecosystem predominantly targets Express 4; routes require manual error propagation |
-| **pg** | `^8.18.0` | PostgreSQL client with connection pooling for database operations | Raw SQL queries with no ORM abstraction; spatial geometry parsing and migrations must be written by hand |
-| **@clerk/clerk-sdk-node** | `^4.13.23` | Authenticates Clerk session tokens from the web dashboard in `server/middleware/auth.js` | Proprietary external vendor dependency for web authentication, creating an architectural split with the mobile JWT implementation |
-| **jsonwebtoken** | `^9.0.3` | Signs and verifies HMAC-SHA256 tokens for mobile client authentication | Stateless tokens cannot be revoked before expiration without maintaining a database-backed token blocklist |
-| **bcryptjs** | `^3.0.3` | Hashes and compares mobile user passwords in `server/routes/auth.js` | Pure JavaScript implementation is portable but significantly slower under CPU load than native C-bindings |
-| **cors** | `^2.8.6` | Configures Cross-Origin Resource Sharing headers on API routes | Permissive defaults if `CORS_ORIGINS` is not defined in the environment |
-| **dotenv** | `^17.2.3` | Loads `.env` file variables into `process.env` in `server/` | Fails silently when `.env` is absent; does not validate presence or types of required variables at boot |
+| **express** | `^5.2.1` | HTTP web framework and REST API routing gateway in `server/` | Express 5 has async error handling, while older middleware ecosystems target Express 4 |
+| **pg** | `^8.18.0` | PostgreSQL client with a single shared pool (`statement_timeout: 10000`) | Raw SQL queries with no ORM abstraction |
+| **node-pg-migrate** | `^8.0.4` | Idempotent PostgreSQL schema migrations in `server/db/migrations/` | Requires running `npm run migrate:up` explicitly before first boot |
+| **zod** | `^4.6.7` | Validates boot environment variables (`src/config/env.js`) and all route payloads | Strict schema errors reject malformed inputs with 400 |
+| **helmet** / **express-rate-limit** | `^9.0.0` / `^8.7.6` | Security headers and IP/email/user rate limiting | In-memory rate-limit store is per-process (single-instance) |
+| **pino** | `^10.4.0` | Structured JSON logging with secret, coordinate, and task-text redaction | Log aggregation requires JSON log parsing |
+| **@clerk/clerk-sdk-node** | `^4.13.23` | Authenticates Clerk session tokens from the web dashboard in `server/src/middleware/auth.js` | Legacy SDK (EOL Jan 2025; migration to `@clerk/express` pending) |
+| **jsonwebtoken** | `^9.0.3` | Signs and verifies HS256 tokens (`iss`/`aud` validated) for mobile & guest clients | Stateless access tokens cannot be revoked before expiry until refresh tokens land |
+| **bcryptjs** | `^3.0.3` | Hashes and compares mobile user passwords in `server/src/routes/auth.js` | Pure JavaScript implementation is portable but slower under CPU load than native bindings |
+| **cors** | `^2.8.6` | Exact-origin CORS allowlist (`CORS_ORIGINS` required in production) | Requires `CORS_ORIGINS` configuration before production startup |
+| **dotenv** | `^17.2.3` | Loads `.env` variables before `src/config/env.js` Zod validation | Local `.env` files remain optional when host injects env vars |
 | **fastapi** | `0.135.2` | ASGI web framework serving `/predict`, `/urgency`, `/health`, and `/feedback` | Synchronous CPU-bound ML model inference in async handlers can block the Python event loop under high concurrent traffic |
 | **uvicorn** | `0.42.0` | ASGI application server hosting the FastAPI service on port 5001 | Runs as a single process in development mode; lacks process supervision or automatic worker restart |
 | **scikit-learn** | `1.8.0` | Computes TF-IDF features and runs Logistic Regression classification | Model serialization via `joblib` binds pickled artifacts to specific scikit-learn and Python versions |
@@ -187,8 +191,7 @@ Dependencies read directly from `server/package.json`, `ml/requirements.txt`, `w
 | **react-native-webview** | `13.15.0` | Embedded browser view for rendering Leaflet map HTML inside mobile | Used as a workaround to avoid native map configuration; incurs high memory overhead, sluggish touch gestures, and WebView startup lag |
 | **expo-location** | `~19.0.8` | Device GPS coordinate querying in `mobile/app/index.tsx` | Only provides foreground location fixes; true background tracking requires an Expo Dev Build with `expo-task-manager` |
 | **expo-notifications** | `~0.32.16` | Push and local notification manager | Completely stubbed out in code (`Notifications = null`) due to runtime incompatibilities inside Expo Go |
-| **@react-native-async-storage/async-storage** | `2.2.0` | Persistent key-value storage for JWT and guest tokens on mobile | Unencrypted storage; tokens and guest identifiers are stored in plaintext on disk |
-| **@clerk/clerk-expo** | `^2.19.31` | Listed in `mobile/package.json` | *Dead dependency:* Abandoned after migrating mobile to custom JWT; unused code bundled in `package.json` |
+| **expo-secure-store** | `~15.0.8` | Encrypted key-value storage for mobile JWTs, user metadata, and guest tokens | Native keystore/Keychain unavailable on plain web targets |
 
 ---
 
@@ -201,15 +204,20 @@ Geomind/
 │   └── perf/                Query EXPLAIN plans before and after spatial indexing
 ├── ml/                      FastAPI NLP microservice for categorization and urgency
 │   ├── data/                Training datasets and offline feedback CSV
-│   └── models/              Serialized TF-IDF vectorizer and logistic regression pickles
+│   ├── models/              Serialized TF-IDF vectorizer, logistic regression pickles, and fingerprint metadata
+│   └── tests/               Pytest internal-key auth and preprocessing skew tests
 ├── mobile/                  Expo React Native mobile application
 │   ├── app/                 File-based router screens (home, tasks, auth)
-│   └── services/            API, routing, and Overpass network client helpers
+│   └── services/            Gateway API, routing, and Overpass network client helpers
 ├── server/                  Express API server and PostGIS orchestration gateway
-│   ├── middleware/          Dual-auth validation (Clerk, JWT, Guest ID)
-│   ├── migrations/          PostgreSQL + PostGIS schema migration scripts
-│   ├── routes/              Authentication, smart bundle, and route endpoints
-│   └── test/                Node test runner integration and fallback tests
+│   ├── db/migrations/       Idempotent node-pg-migrate PostgreSQL + PostGIS migrations
+│   └── src/
+│       ├── config/          Zod env validation and Pino logger
+│       ├── db/              Shared PostgreSQL connection pool
+│       ├── middleware/      Dual-auth, Zod validation, rate limiting, and error handling
+│       ├── routes/          Auth, tasks, location, nearby, health, feedback, bundle, and route endpoints
+│       └── services/        ML client, batched trigger engine, Overpass, and OSRM helpers
+│   └── test/                Node test runner unit, characterization, security, and PostGIS integration tests
 └── web/                     React web dashboard (Create React App)
     ├── public/              Static HTML index and application assets
     └── src/                 React UI components, services, and Leaflet styles
@@ -231,19 +239,19 @@ Listed plainly because they determine whether this is useful to you.
 
 **Feedback never retrains anything (and ML container storage is ephemeral).** Client corrections route through the gateway (`POST /api/feedback`) and append to `ml/data/feedback_data.csv`. `train.py` can ingest that file, but retraining is strictly a manual offline step (no scheduler, worker, or endpoint ever triggers it). In container deployments, the ML container's filesystem is ephemeral, so anything written to `ml/data/feedback_data.csv` is lost on restart.
 
-**`/location` issues N+1 queries.** Pending tasks are evaluated in a loop, each doing its own SELECT, UPDATE, and INSERT. At 50 pending tasks that's ~150 round-trips per location ping. Needs rewriting as a single batched query with a `LATERAL` join.
+**Guest sessions expire without refresh rotation yet.** Registered mobile tokens (`1h` default) and guest tokens (`7d` default) do not yet have a refresh-token flow; when a guest token expires on mobile, the client surfaces an explicit "Session Expired" prompt rather than auto-calling `POST /auth/guest` (which would create a new `guest_<uuid>` and orphan existing tasks).
 
-**`/health` is partially honest.** Database and ML service are genuinely probed. OSRM and Overpass status are read from environment variables, not checked.
+**`/health` is partially honest (while `/healthz` is pure liveness).** `GET /healthz` checks process liveness with no dependencies; `GET /health` genuinely probes Postgres and the ML service, while OSRM and Overpass status are read from environment configuration.
 
 **External services are demo infrastructure.** Public Overpass endpoints and the OSRM demo server are community resources with usage limits that forbid production or commercial traffic. Any real deployment needs self-hosted OSRM (Docker + a regional `.osm.pbf` extract) and either a self-hosted Overpass instance or a commercial POI provider.
 
-**Test coverage is focused on unit, characterization, security, and ML checks.** Server unit, characterization, and security tests run with mocked Postgres/external HTTP when local DB is unavailable; ML tests cover `X-Internal-Key` auth, Pydantic validation, and preprocessing skew. Frontend and mobile have no automated test suites yet.
+**Test coverage is focused on backend and ML suites.** Server unit, characterization, security, and PostGIS integration tests (`REQUIRE_DB_TESTS=1` in CI) plus ML `pytest` tests run automatically in CI; `web/` and `mobile/` rely on `npm run build` and `tsc --noEmit` without dedicated UI component test suites yet.
 
 **ML endpoints require `X-Internal-Key` via the gateway.** Direct browser/mobile calls to port 5001 were replaced with authenticated gateway routes (`POST /api/predict`, `POST /api/feedback`), and `/health` reports `"degraded"` when model artifacts or preprocessing metadata fail to load.
 
 **`GET /api/smart-bundle` returns `route: null` when zero stores are found across all categories.** This is intended behaviour — there is no route to return — not the OSRM failure case, which always falls back to straight-line distance.
 
-**The 100k-row benchmark seeding script is not committed.** The EXPLAIN numbers above cannot currently be reproduced from a clean clone.
+**Legacy `@clerk/clerk-sdk-node` v4 dependency.** Web session verification still uses `@clerk/clerk-sdk-node` v4 (EOL January 2025) until migrated to `@clerk/express`.
 
 ---
 
@@ -260,13 +268,15 @@ cd server && DATABASE_URL=postgresql://user:pass@localhost:5432/geomind npm run 
 psql -d geomind -f server/seed.sql
 ```
 
-If you are adopting `node-pg-migrate` on an **existing** database that already has tables from `seed.sql`, `001_phase1_smart_errand.sql`, and earlier runtime DDL, mark the baseline migrations as applied without modifying existing columns or data:
+On an **existing** database that already has tables from `seed.sql`, `001_phase1_smart_errand.sql`, or earlier builds, run the same command:
 
 ```bash
-cd server && DATABASE_URL=postgresql://user:pass@localhost:5432/geomind npm run migrate:fake
+cd server && DATABASE_URL=postgresql://user:pass@localhost:5432/geomind npm run migrate:up
 ```
 
-All baseline migrations in `server/db/migrations/` also use idempotent `IF NOT EXISTS` / `DO $$` guards.
+Every baseline migration in `server/db/migrations/` uses idempotent `IF NOT EXISTS` / `DO $$` guards, so `npm run migrate:up` safely brings existing databases under `node-pg-migrate` tracking without failing or altering column types.
+
+> **Warning:** **Never run `npm run migrate:down` on a database with data** — the down migrations drop tables and indexes (`smart_tasks`, `places`, `user_habits`, `trigger_events`, `mobile_users`) and will destroy data.
 
 ### Backend
 
@@ -372,9 +382,10 @@ Params: `lat`, `lng`, `radius` (default 2000)
 
 `osrm_used: false` means the straight-line fallback produced the route; the explainability array says so too.
 
-### `GET /health`
+### `GET /healthz` and `GET /health`
 
-Reports database and ML service health from live probes; OSRM and Overpass status reflect configuration only.
+- `GET /healthz`: Dependency-free liveness probe returning `200 { status: "ok", timestamp }`.
+- `GET /health`: Readiness probe reporting database and ML service health from live probes; OSRM and Overpass status reflect configuration only.
 
 ---
 
@@ -434,7 +445,7 @@ CREATE TABLE trigger_events (
 );
 ```
 
-> **Schema drift note:** `trigger_events` and `mobile_users` are created dynamically at runtime on startup in [`server/index.js`](server/index.js) and [`server/routes/auth.js`](server/routes/auth.js), not in `server/migrations/001_phase1_smart_errand.sql`. Similarly, columns `store_name`, `rating`, and `task_id` on `user_habits` are added via startup queries rather than the initial migration file.
+> **Migrations note:** All schema tables and indexes (including `trigger_events`, `mobile_users`, and the `user_habits` store/rating columns) are managed by idempotent `node-pg-migrate` migrations in `server/db/migrations/`, with zero runtime DDL on server startup.
 
 ---
 
@@ -445,7 +456,7 @@ In rough priority order:
 1. Background geofencing via Expo Dev Client — restores the proactive reminder premise
 2. Opening-hours parsing and filtering
 3. Self-hosted OSRM and POI source
-4. Batch the `/location` proximity evaluation into a single query
+4. Refresh token rotation for mobile and guest sessions (and migrating off `@clerk/clerk-sdk-node` v4)
 5. Wire `created_at` through to the urgency scorer so time-decay activates
 6. Calendar integration — surface errands that fit a gap in the day
 7. Import from existing task apps (Todoist, Google Tasks, Reminders) to remove the cold-start problem

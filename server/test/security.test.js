@@ -34,7 +34,7 @@ Pool.prototype.connect = async function mockedConnect() {
 };
 
 const request = require("supertest");
-const app = require("../index");
+const app = require("../src/app");
 const { loadEnv } = require("../src/config/env");
 
 function signToken(payload, opts = {}) {

@@ -1,8 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const routeUtils = require("../routes/route")._test;
-const bundleUtils = require("../routes/bundles")._test;
+const routeUtils = require("../src/routes/route")._test;
+const bundleUtils = require("../src/routes/bundles")._test;
 
 test("route fallback orders stops by straight-line distance", () => {
   const result = routeUtils.buildFallbackRoute(25.4322, 81.7707, [
