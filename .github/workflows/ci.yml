@@ -62,9 +62,13 @@ jobs:
           cache-dependency-path: ml/requirements.txt
       - name: Install ML dependencies and test tools
         run: pip install -r ml/requirements.txt pytest httpx
-      - name: Download NLTK corpora
-        run: python -m nltk.downloader stopwords wordnet omw-1.4
+      - name: Download and unpack NLTK corpora
+        run: |
+          python -m nltk.downloader -d "$HOME/nltk_data" stopwords wordnet omw-1.4
+          python -c "import os,zipfile; b=os.path.expanduser('~/nltk_data/corpora'); [zipfile.ZipFile(os.path.join(b,n+'.zip')).extractall(b) for n in ('wordnet','omw-1.4')]"
       - name: Run ML pytest suite
+        env:
+          GEOMIND_ENV: production
         run: pytest ml/tests -v
 
   web:

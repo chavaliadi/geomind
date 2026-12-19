@@ -27,3 +27,5 @@ python3 evaluate.py
 # Boot the FastAPI service on :5001
 python3 app.py
 ```
+
+`wordnet` and `omw-1.4` must be unzipped, because NLTK 3.9 cannot find them as `.zip` files.

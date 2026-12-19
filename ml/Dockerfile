@@ -7,7 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt \
- && python -m nltk.downloader -d "$NLTK_DATA" stopwords wordnet omw-1.4
+ && python -m nltk.downloader -d "$NLTK_DATA" stopwords wordnet omw-1.4 \
+ && python -c "import os,zipfile; b=os.path.join(os.environ['NLTK_DATA'],'corpora'); [zipfile.ZipFile(os.path.join(b,n+'.zip')).extractall(b) for n in ('wordnet','omw-1.4')]"
 COPY . .
 # Train inside the image so the model and the text preprocessing come from the same environment
 RUN python train.py
